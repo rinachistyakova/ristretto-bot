@@ -4,6 +4,8 @@ import asyncio
 import logging
 import os
 import random
+import json
+from uuid import uuid4
 from contextlib import suppress
 from datetime import datetime, timedelta
 from itertools import combinations
@@ -13,6 +15,8 @@ import asyncpg
 from dotenv import load_dotenv
 
 from v2_foundation import ensure_v2_foundation
+from iteration2_admin import (ensure_admin_schema, lock_org, change_department, change_org_team,
+                              restored_status, role_label, normalized_label, broadcast_status_message)
 from iteration2_ux import (NAME_PROMPT, NAME_ERROR, valid_full_name,
                            SUGGESTION_MAX_LENGTH, latest_suggestion_due, suggestion_batches)
 
@@ -172,6 +176,31 @@ async def configure_bot_commands() -> None:
             logging.exception("Не удалось установить персональное меню команд для %s", admin_id)
 
 
+async def sync_chat_commands(user_id: int) -> None:
+    try:
+        scope=BotCommandScopeChat(chat_id=user_id)
+        if is_admin(user_id):
+            await bot.set_my_commands(USER_BOT_COMMANDS + [BotCommand(command='admin', description='Админка Random Ristretto')],scope=scope)
+        else:
+            await bot.delete_my_commands(scope=scope)
+    except Exception:
+        logging.exception('Не удалось синхронизировать персональное меню для %s',user_id)
+
+
+async def reset_known_former_admin_menus() -> None:
+    # Repair older per-chat menus on startup without contacting every employee.
+    try:
+        assert pool is not None
+        async with pool.acquire() as conn:
+            rows=await conn.fetch("""SELECT DISTINCT target_user_id FROM admin_audit_log
+                WHERE action IN ('add_admin','remove_admin','revoke_access') AND target_user_id IS NOT NULL""")
+        for row in rows:
+            if not is_admin(row['target_user_id']):
+                await sync_chat_commands(row['target_user_id'])
+    except Exception:
+        logging.exception('Не удалось сбросить старые персональные меню')
+
+
 def user_help_text(user: asyncpg.Record | dict | None) -> str:
     if not user:
         return "Сначала отправь /start — познакомимся и создадим профиль."
@@ -249,7 +278,7 @@ LEGACY_TEAM_LABELS = {
 }
 
 # All users have the same three-step onboarding. External colleagues participate normally.
-REGISTRATION_TEAM_LABELS = {
+DEPARTMENT_SEEDS = {
     "product": "Продукт",
     "analytics": "Аналитика",
     "business_development": "Биздев",
@@ -260,7 +289,22 @@ REGISTRATION_TEAM_LABELS = {
     "finance": "Финансы",
     "external": "Другая вертикаль",
 }
-TEAM_LABELS = {**LEGACY_TEAM_LABELS, **REGISTRATION_TEAM_LABELS}
+REGISTRATION_TEAM_LABELS = dict(DEPARTMENT_SEEDS)
+TEAM_LABELS = {**LEGACY_TEAM_LABELS, **DEPARTMENT_SEEDS}
+
+
+async def refresh_department_cache():
+    assert pool is not None
+    async with pool.acquire() as conn:
+        rows = await conn.fetch('SELECT department_key,name,is_active FROM org_departments ORDER BY sort_order,department_key')
+    active = {r['department_key']: r['name'] for r in rows if r['is_active']}
+    active['external'] = DEPARTMENT_SEEDS['external']
+    all_labels = {**LEGACY_TEAM_LABELS, **{r['department_key']: r['name'] for r in rows}, 'external': DEPARTMENT_SEEDS['external']}
+    # No await between the updates, so synchronous label lookup sees a consistent cache.
+    REGISTRATION_TEAM_LABELS.clear()
+    REGISTRATION_TEAM_LABELS.update(active)
+    TEAM_LABELS.clear()
+    TEAM_LABELS.update(all_labels)
 
 
 
@@ -536,9 +580,11 @@ async def init_db() -> None:
         # Random Ristretto v2: additive foundation only.
         # This does not switch the current user-facing UX to v2 yet.
         await ensure_v2_foundation(conn, ADMIN_ID)
+        await ensure_admin_schema(conn, DEPARTMENT_SEEDS)
         await backfill_match_relationships(conn)
 
     await refresh_admin_cache()
+    await refresh_department_cache()
 
 
 async def get_user(user_id: int):
@@ -623,6 +669,7 @@ async def register_user(user_id: int, username: str | None, first_name: str | No
                     display_name=$4,
                     name_confirmed=0,
                     team=NULL,
+                    org_team_id=NULL,
                     responsibility_text=NULL,
                     active=0,
                     confirmed=0,
@@ -636,6 +683,9 @@ async def register_user(user_id: int, username: str | None, first_name: str | No
                     activated_at=NULL,
                     access_denied_at=NULL,
                     access_denied_reason=NULL,
+                    access_denied_reason_text=NULL,
+                    access_denied_by=NULL,
+                    access_denied_previous_status=NULL,
                     last_interaction_at=NOW(),
                     delivery_available=1,
                     updated_at=NOW()
@@ -666,16 +716,20 @@ async def set_display_name(user_id: int, display_name: str) -> None:
         """, display_name, user_id)
 
 
-async def set_profile_team(user_id: int, team: str) -> None:
+async def set_profile_team(user_id: int, team: str) -> bool:
     assert pool is not None
     async with pool.acquire() as conn:
-        await conn.execute("""
-            UPDATE users
-            SET team=$1,
-                org_team_id=CASE WHEN team IS DISTINCT FROM $1 THEN NULL ELSE org_team_id END,
-                updated_at=NOW()
-            WHERE user_id=$2 AND deleted_at IS NULL
-        """, team, user_id)
+        async with conn.transaction():
+            await lock_org(conn)
+            if team != 'external' and not await conn.fetchval('SELECT is_active FROM org_departments WHERE department_key=$1', team):
+                return False
+            result = await conn.execute("""
+                UPDATE users SET team=$1,
+                    org_team_id=CASE WHEN team IS DISTINCT FROM $1 THEN NULL ELSE org_team_id END,
+                    updated_at=NOW()
+                WHERE user_id=$2 AND deleted_at IS NULL
+            """, team,user_id)
+            return result == 'UPDATE 1'
 
 
 async def get_active_org_teams(department_key: str):
@@ -739,6 +793,9 @@ async def activate_pending_user(user_id: int) -> bool:
                     activated_at=NOW(),
                     access_denied_at=NULL,
                     access_denied_reason=NULL,
+                    access_denied_reason_text=NULL,
+                    access_denied_by=NULL,
+                    access_denied_previous_status=NULL,
                     updated_at=NOW()
                 WHERE user_id=$1
                   AND status='pending_activation'
@@ -748,7 +805,7 @@ async def activate_pending_user(user_id: int) -> bool:
             return result == "UPDATE 1"
 
 
-async def deny_pending_user(user_id: int) -> bool:
+async def deny_pending_user(user_id: int, actor_id: int) -> bool:
     assert pool is not None
     async with pool.acquire() as conn:
         result = await conn.execute("""
@@ -758,11 +815,12 @@ async def deny_pending_user(user_id: int) -> bool:
                 removed_by_admin=1,
                 confirmed_cycle=NULL,
                 access_denied_at=NOW(),
-                access_denied_reason='activation_rejected',
+                access_denied_reason='activation_rejected', access_denied_reason_text=NULL,
+                access_denied_by=$2,access_denied_previous_status='pending_activation',
                 updated_at=NOW()
             WHERE user_id=$1
               AND status='pending_activation'
-        """, user_id)
+        """, user_id,actor_id)
         return result.endswith("1")
 
 
@@ -792,7 +850,11 @@ async def pause_user(user_id: int) -> bool:
               AND deleted_at IS NULL
               AND status='active'
         """, user_id)
-        return result.endswith("1")
+    changed=result=='UPDATE 1'
+    if changed and user_id!=ADMIN_ID and is_admin(user_id):
+        await refresh_admin_cache()
+        await sync_chat_commands(user_id)
+    return changed
 
 
 async def resume_user(user_id: int) -> str:
@@ -808,15 +870,14 @@ async def resume_user(user_id: int) -> str:
 
     assert pool is not None
     async with pool.acquire() as conn:
-        await conn.execute("""
-            UPDATE users
-            SET active=1,
-                status='active',
-                last_interaction_at=NOW(),
-                delivery_available=1,
-                updated_at=NOW()
-            WHERE user_id=$1
+        result=await conn.execute("""
+            UPDATE users SET active=1,status='active',last_interaction_at=NOW(),delivery_available=1,updated_at=NOW()
+            WHERE user_id=$1 AND status IN ('active','paused') AND removed_by_admin=0 AND deleted_at IS NULL
         """, user_id)
+    if result != 'UPDATE 1':
+        return 'admin_removed'
+    await refresh_admin_cache()
+    await sync_chat_commands(user_id)
     return "ok"
 
 
@@ -843,6 +904,7 @@ async def anonymize_self(user_id: int) -> None:
                     display_name='Удалённый пользователь',
                     name_confirmed=0,
                     team=NULL,
+                    org_team_id=NULL,
                     responsibility_text=NULL,
                     active=0,
                     confirmed_cycle=NULL,
@@ -861,38 +923,33 @@ async def anonymize_self(user_id: int) -> None:
         await configure_bot_commands()
     except Exception:
         logging.exception("Не удалось обновить меню команд после удаления профиля")
+    await sync_chat_commands(user_id)
 
 
-async def remove_user_by_admin(user_id: int) -> bool:
-    if user_id == ADMIN_ID:
+async def remove_user_by_admin(user_id: int, actor_id: int, reason: str) -> bool:
+    if user_id == ADMIN_ID or not is_admin(actor_id) or not 1 <= len(reason.strip()) <= 400:
         return False
-
     assert pool is not None
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("DELETE FROM user_flows WHERE user_id=$1", user_id)
             result = await conn.execute("""
-                UPDATE users
-                SET active=0,
-                    confirmed_cycle=NULL,
-                    status='access_denied',
-                    role='user',
-                    removed_by_admin=1,
-                    deleted_at=NULL,
-                    access_denied_at=NOW(),
-                    access_denied_reason='admin_revoked',
+                UPDATE users SET active=0, confirmed_cycle=NULL,
+                    access_denied_previous_status=status,
+                    status='access_denied', role='user', removed_by_admin=1,
+                    access_denied_at=NOW(), access_denied_reason='admin_revoked', access_denied_reason_text=$2, access_denied_by=$3,
                     updated_at=NOW()
-                WHERE user_id=$1
-            """, user_id)
-
-    changed = result.endswith("1")
-    if changed:
-        await refresh_admin_cache()
-        try:
-            await configure_bot_commands()
-        except Exception:
-            logging.exception("Не удалось обновить меню команд после закрытия доступа")
-    return changed
+                WHERE user_id=$1 AND status IN ('active','paused','pending_activation') AND deleted_at IS NULL
+            """, user_id,reason.strip(),actor_id)
+            if result != 'UPDATE 1':
+                return False
+            await conn.execute('DELETE FROM user_flows WHERE user_id=$1', user_id)
+            await conn.execute("""INSERT INTO admin_audit_log
+                (admin_user_id,action,target_user_id,object_type,object_id,metadata,created_at)
+                VALUES($1,'revoke_access',$2,'user',$2,$3::jsonb,NOW())""",
+                actor_id,user_id,json.dumps({'reason':reason.strip()},ensure_ascii=False))
+    await refresh_admin_cache()
+    await sync_chat_commands(user_id)
+    return True
 
 
 async def deactivate_unreachable_user(user_id: int) -> None:
@@ -1339,7 +1396,7 @@ def profile_name_confirm_keyboard() -> InlineKeyboardMarkup:
 def profile_team_keyboard(mode: str = "onboarding") -> InlineKeyboardMarkup:
     prefix = "profile_team_edit" if mode == "edit" else "profile_team"
     rows = [
-        [InlineKeyboardButton(text=label, callback_data=f"{prefix}:{team}")]
+        [InlineKeyboardButton(text=label[:64], callback_data=f"{prefix}:{team}")]
         for team, label in REGISTRATION_TEAM_LABELS.items()
         if team != "external"
     ]
@@ -1567,6 +1624,7 @@ async def start(message: Message) -> None:
         message.from_user.username,
         message.from_user.first_name,
     )
+    await sync_chat_commands(message.from_user.id)
 
     if user["status"] == "access_denied":
         await message.answer(access_denied_message())
@@ -1655,7 +1713,9 @@ async def profile_team_callback(callback: CallbackQuery) -> None:
         await callback.answer("Этот шаг уже завершён.", show_alert=True)
         return
 
-    await set_profile_team(callback.from_user.id, team)
+    if not await set_profile_team(callback.from_user.id, team):
+        await callback.answer("Департамент больше недоступен. Открой профиль заново.", show_alert=True)
+        return
     revision = await get_flow(callback.from_user.id)
     if (
         revision and revision["flow_type"] == "profile_revision_target"
@@ -1757,7 +1817,9 @@ async def profile_team_edit_value_callback(callback: CallbackQuery) -> None:
         await callback.answer("Профиль недоступен.", show_alert=True)
         return
 
-    await set_profile_team(callback.from_user.id, team)
+    if not await set_profile_team(callback.from_user.id, team):
+        await callback.answer("Департамент больше недоступен. Открой профиль заново.", show_alert=True)
+        return
     user = await get_user(callback.from_user.id)
     await callback.message.answer("Департамент обновлён.")
     await show_profile(callback.message, user)
@@ -1802,17 +1864,19 @@ async def profile_org_team_set_callback(callback: CallbackQuery) -> None:
         return
     assert pool is not None
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("""
-            UPDATE users AS u
-            SET org_team_id=t.id, updated_at=NOW()
-            FROM org_teams AS t
-            WHERE u.user_id=$1 AND t.id=$2
-              AND u.team=t.department_key AND t.is_active=TRUE
-              AND u.status IN ('active','paused','pending_activation')
-              AND u.onboarding_step='completed'
-              AND u.deleted_at IS NULL AND u.removed_by_admin=0
-            RETURNING t.name
-        """, callback.from_user.id, team_id)
+        async with conn.transaction():
+            await lock_org(conn)
+            row = await conn.fetchrow("""
+                UPDATE users AS u
+                SET org_team_id=t.id, updated_at=NOW()
+                FROM org_teams AS t
+                WHERE u.user_id=$1 AND t.id=$2
+                  AND u.team=t.department_key AND t.is_active=TRUE
+                  AND u.status IN ('active','paused','pending_activation')
+                  AND u.onboarding_step='completed'
+                  AND u.deleted_at IS NULL AND u.removed_by_admin=0
+                RETURNING t.name
+            """, callback.from_user.id, team_id)
     if not row:
         await callback.answer("Команда недоступна. Открой профиль заново.", show_alert=True)
         return
@@ -1953,7 +2017,7 @@ async def admin_deny_activation_callback(callback: CallbackQuery) -> None:
         await callback.answer("Профиль не найден.", show_alert=True)
         return
 
-    denied = await deny_pending_user(user_id)
+    denied = await deny_pending_user(user_id,callback.from_user.id)
     if not denied:
         await callback.answer("Профиль уже обработан.", show_alert=True)
         return
@@ -2915,7 +2979,7 @@ def thanks_search_results_keyboard(users: list[asyncpg.Record]) -> InlineKeyboar
 
 def thanks_team_browse_keyboard() -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=label, callback_data=f"thanks_team:{team}")]
+        [InlineKeyboardButton(text=label[:64], callback_data=f"thanks_team:{team}")]
         for team, label in REGISTRATION_TEAM_LABELS.items()
     ]
     rows.append([InlineKeyboardButton(text="Отмена", callback_data="thanks_cancel")])
@@ -3234,7 +3298,7 @@ async def thanks_browse_teams_callback(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("thanks_team:"))
 async def thanks_team_callback(callback: CallbackQuery) -> None:
     team = callback.data.split(":", 1)[1]
-    if team not in TEAM_LABELS:
+    if team not in REGISTRATION_TEAM_LABELS and team not in LEGACY_TEAM_LABELS:
         await callback.answer("Неизвестная команда.", show_alert=True)
         return
 
@@ -3855,10 +3919,11 @@ async def moderate_public_thanks(
                         removed_by_admin=1,
                         confirmed_cycle=NULL,
                         access_denied_at=NOW(),
-                        access_denied_reason='thanks_moderation_abuse',
+                        access_denied_reason='thanks_moderation_abuse', access_denied_reason_text=NULL,
+                        access_denied_by=$2, access_denied_previous_status=status,
                         updated_at=NOW()
                     WHERE user_id=$1
-                """, row["sender_id"])
+                """, row["sender_id"], admin_id)
                 audit_action = "remove_digest_item_and_revoke"
 
             await conn.execute("""
@@ -3871,6 +3936,7 @@ async def moderate_public_thanks(
 
     if action == "revoke":
         await refresh_admin_cache()
+        await sync_chat_commands(row["sender_id"])
 
     if action == "keep":
         return True, "Оставлено в пятничных хайлайтах."
@@ -3958,10 +4024,11 @@ async def moderate_group_thanks(thanks_id: int, admin_id: int, action: str) -> t
                     UPDATE users SET status='access_denied', active=0, role='user',
                         removed_by_admin=1, confirmed_cycle=NULL,
                         access_denied_at=NOW(),
-                        access_denied_reason='thanks_moderation_abuse',
+                        access_denied_reason='thanks_moderation_abuse', access_denied_reason_text=NULL,
+                        access_denied_by=$2, access_denied_previous_status=status,
                         updated_at=NOW()
                     WHERE user_id=$1
-                """, item["sender_id"])
+                """, item["sender_id"], admin_id)
                 with_admin_refresh = True
             await conn.execute("""
                 INSERT INTO admin_audit_log (
@@ -3971,6 +4038,7 @@ async def moderate_group_thanks(thanks_id: int, admin_id: int, action: str) -> t
             """, admin_id, "group_thanks_" + action, item["sender_id"], thanks_id)
     if with_admin_refresh:
         await refresh_admin_cache()
+        await sync_chat_commands(item["sender_id"])
     return True, (
         "Оставлено в дайджесте." if action == "keep" else
         "Убрано из дайджеста." if action == "remove" else
@@ -4752,11 +4820,11 @@ async def get_admin_dashboard_counts(cycle_key: str) -> dict:
 
 async def send_admin_home(message: Message, user_id: int) -> None:
     search_flow = await get_flow(user_id)
-    if search_flow and search_flow["flow_type"] == "admin_user_search":
+    if search_flow and search_flow["flow_type"] in {"admin_user_search","admin_org_department","admin_org_team","admin_org_move","admin_org_confirm","admin_access_close"}:
         await clear_flow(user_id)
     cycle_key = current_cycle()
     counts = await get_admin_dashboard_counts(cycle_key)
-    role = "owner" if is_owner(user_id) else "admin"
+    role = role_label("owner" if is_owner(user_id) else "admin")
     await message.answer(
         "Random Ristretto · админка\n\n"
         f"Роль: {role}\n"
@@ -4799,6 +4867,17 @@ async def get_admin_broadcast_recipients():
         """)
 
 
+async def set_broadcast_state(conn,key,status):
+    await conn.execute("""INSERT INTO admin_broadcast_states(cycle_key,status) VALUES($1,$2)
+        ON CONFLICT(cycle_key) DO UPDATE SET status=EXCLUDED.status,updated_at=NOW()""",key,status)
+
+
+async def lookup_broadcast_state(key):
+    assert pool is not None
+    async with pool.acquire() as conn:
+        return await conn.fetchval('SELECT status FROM admin_broadcast_states WHERE cycle_key=$1',key)
+
+
 @router.callback_query(F.data == "admin_message_all")
 async def admin_message_all_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
@@ -4812,14 +4891,17 @@ async def admin_message_all_callback(callback: CallbackQuery) -> None:
             # Do not offer a retry while a recent run could still be active.
             assert pool is not None
             async with pool.acquire() as conn:
-                recovered = await conn.fetchrow("""
-                    UPDATE user_flows
-                    SET step='retry', updated_at=NOW()
-                    WHERE user_id=$1 AND flow_type='admin_broadcast'
-                      AND step='sending'
-                      AND updated_at < NOW() - INTERVAL '15 minutes'
-                    RETURNING cycle_key
-                """, callback.from_user.id)
+                async with conn.transaction():
+                    recovered = await conn.fetchrow("""
+                        UPDATE user_flows
+                        SET step='retry', updated_at=NOW()
+                        WHERE user_id=$1 AND flow_type='admin_broadcast'
+                          AND step='sending'
+                          AND updated_at < NOW() - INTERVAL '15 minutes'
+                        RETURNING cycle_key
+                    """, callback.from_user.id)
+                    if recovered:
+                        await set_broadcast_state(conn,recovered['cycle_key'],'retry')
             if not recovered:
                 await callback.answer(
                     "Рассылка выполняется. Если она прервалась, повтори через 15 минут.",
@@ -4872,16 +4954,16 @@ async def admin_message_cancel_callback(callback: CallbackQuery) -> None:
         return
 
     key = f"{callback.from_user.id}:{callback.message.chat.id}:{callback.data.split(':')[-1]}"
-    flow = await get_flow(callback.from_user.id)
-    if (
-        not flow or flow["flow_type"] != "admin_broadcast"
-        or flow["cycle_key"] != key
-        or flow["step"] not in {"confirm", "retry"}
-    ):
-        await callback.answer("Это сообщение уже неактуально.", show_alert=True)
+    assert pool is not None
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            cancelled=await conn.fetchval("""DELETE FROM user_flows WHERE user_id=$1 AND flow_type='admin_broadcast'
+                AND cycle_key=$2 AND step IN ('confirm','retry') RETURNING user_id""",callback.from_user.id,key)
+            if cancelled is not None:
+                await set_broadcast_state(conn,key,'cancelled')
+    if cancelled is None:
+        await callback.answer(broadcast_status_message(await lookup_broadcast_state(key)),show_alert=True)
         return
-
-    await clear_flow(callback.from_user.id)
     await callback.message.answer("Рассылка отменена.")
     await callback.answer()
 
@@ -4896,14 +4978,17 @@ async def admin_message_send_callback(callback: CallbackQuery) -> None:
     key = f"{callback.from_user.id}:{callback.message.chat.id}:{callback.data.split(':')[-1]}"
     assert pool is not None
     async with pool.acquire() as conn:
-        draft = await conn.fetchrow("""
-            UPDATE user_flows SET step='sending', updated_at=NOW()
-            WHERE user_id=$1 AND flow_type='admin_broadcast'
-              AND step IN ('confirm', 'retry') AND cycle_key=$2
-            RETURNING draft_text
-        """, callback.from_user.id, key)
-    if not draft or not draft["draft_text"]:
-        await callback.answer("Рассылка уже выполняется или отменена.", show_alert=True)
+        async with conn.transaction():
+            draft = await conn.fetchrow("""
+                UPDATE user_flows SET step='sending', updated_at=NOW()
+                WHERE user_id=$1 AND flow_type='admin_broadcast'
+                  AND step IN ('confirm', 'retry') AND cycle_key=$2 AND draft_text IS NOT NULL AND draft_text <> ''
+                RETURNING draft_text
+            """, callback.from_user.id, key)
+            if draft:
+                await set_broadcast_state(conn,key,'sending')
+    if not draft:
+        await callback.answer(broadcast_status_message(await lookup_broadcast_state(key)),show_alert=True)
         return
 
     await callback.answer("Рассылка началась")
@@ -4956,18 +5041,20 @@ async def admin_message_send_callback(callback: CallbackQuery) -> None:
         f"Ошибок: {errors}"
     )
     async with pool.acquire() as conn:
-        if errors:
-            await conn.execute("""
-                UPDATE user_flows SET step='retry', updated_at=NOW()
-                WHERE user_id=$1 AND flow_type='admin_broadcast'
-                  AND cycle_key=$2 AND step='sending'
-            """, callback.from_user.id, key)
-        else:
-            await conn.execute("""
-                DELETE FROM user_flows
-                WHERE user_id=$1 AND flow_type='admin_broadcast'
-                  AND cycle_key=$2 AND step='sending'
-            """, callback.from_user.id, key)
+        async with conn.transaction():
+            if errors:
+                await conn.execute("""
+                    UPDATE user_flows SET step='retry', updated_at=NOW()
+                    WHERE user_id=$1 AND flow_type='admin_broadcast'
+                      AND cycle_key=$2 AND step='sending'
+                """, callback.from_user.id, key)
+            else:
+                await conn.execute("""
+                    DELETE FROM user_flows
+                    WHERE user_id=$1 AND flow_type='admin_broadcast'
+                      AND cycle_key=$2 AND step='sending'
+                """, callback.from_user.id, key)
+            await set_broadcast_state(conn,key,'retry' if errors else 'completed')
 
     if errors:
         keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -5305,7 +5392,7 @@ async def admin_profile_field_callback(callback: CallbackQuery) -> None:
     if field == "team":
         rows = [
             [InlineKeyboardButton(
-                text=label or "Другая команда",
+                text=label[:64] or "Другая команда",
                 callback_data=f"admin_profile_team:{target_id}:{team}",
             )]
             for team, label in REGISTRATION_TEAM_LABELS.items()
@@ -5350,7 +5437,9 @@ async def admin_profile_team_callback(callback: CallbackQuery) -> None:
         await clear_flow(callback.from_user.id)
         await callback.answer("Карточка недоступна.", show_alert=True)
         return
-    await set_profile_team(target_id, team)
+    if not await set_profile_team(target_id, team):
+        await callback.answer("Департамент больше недоступен. Открой карточку заново.", show_alert=True)
+        return
     await audit_admin_action(callback.from_user.id, "admin_edit_team", target_user_id=target_id, object_type="user", object_id=target_id)
     await clear_flow(callback.from_user.id)
     await callback.message.answer("Департамент обновлён.")
@@ -5471,63 +5560,275 @@ async def admin_profile_revision_cancel_callback(callback: CallbackQuery) -> Non
     await callback.answer()
 
 
-# Управление вложенными командами через админку. Департаменты фиксированы.
-@router.callback_query(F.data == "admin_org_teams_menu")
-async def admin_org_teams_menu_callback(callback: CallbackQuery) -> None:
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
-        return
+# Iteration 2: department actions are on the department list; team actions on the team list.
+def org_keyboard(items):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=label[:64], callback_data=data)] for label, data in items
+    ])
+
+
+def department_items(action=None, exclude=None):
+    return [(label, f'org_dp:{action}:{key}' if action else f'admin_org_dept:{key}')
+            for key, label in REGISTRATION_TEAM_LABELS.items() if key not in ('external', exclude)]
+
+
+async def clear_org_dialog(user_id):
+    flow = await get_flow(user_id)
+    if flow and flow['flow_type'] in ('admin_org_team','admin_org_department','admin_org_move','admin_org_confirm'):
+        await clear_flow(user_id)
+
+
+async def send_org_departments(message):
     assert pool is not None
     async with pool.acquire() as conn:
-        counts = await conn.fetch("""
-            SELECT department_key, COUNT(*) AS total
-            FROM org_teams WHERE is_active=TRUE GROUP BY department_key
-        """)
-    by_department = {row["department_key"]: row["total"] for row in counts}
-    rows = [
-        [InlineKeyboardButton(
-            text=f"{label} ({by_department.get(key, 0)})"[:64],
-            callback_data=f"admin_org_dept:{key}",
-        )]
-        for key, label in REGISTRATION_TEAM_LABELS.items()
-        if key != "external"
-    ]
-    rows.append([InlineKeyboardButton(text="← В админку", callback_data="admin_home")])
-    await callback.message.answer(
-        "Команды и подразделения\n\nВыбери департамент:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+        counts = await conn.fetch('SELECT department_key,COUNT(*) AS total FROM org_teams WHERE is_active GROUP BY department_key')
+    by_dept = {r['department_key']: r['total'] for r in counts}
+    items = [(f'{label} · {by_dept.get(key,0)}', f'admin_org_dept:{key}')
+             for key,label in REGISTRATION_TEAM_LABELS.items() if key != 'external']
+    items += [('Добавить департамент','org_dept_add'),('Переименовать департамент','org_dept_pick:rename'),
+              ('Архивировать департамент','org_dept_pick:archive'),('Архив департаментов','org_dept_pick:restore'),
+              ('Назад','admin_home')]
+    await message.answer('Команды и подразделения\n\nДепартаменты (число команд):', reply_markup=org_keyboard(items))
+
+
+@router.callback_query(F.data == 'admin_org_teams_menu')
+async def admin_org_teams_menu_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    await clear_org_dialog(callback.from_user.id)
+    await send_org_departments(callback.message)
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("admin_org_dept:"))
+@router.callback_query(F.data == 'org_dept_add')
+async def org_dept_add_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    await set_flow(callback.from_user.id,'admin_org_department','add')
+    await callback.message.answer('Введи название нового департамента (2–100 символов).',
+        reply_markup=org_keyboard([('Отмена','admin_org_teams_menu')]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_dept_pick:'))
+async def org_dept_pick_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    action = callback.data.split(':')[1]
+    await clear_org_dialog(callback.from_user.id)
+    if action == 'restore':
+        assert pool is not None
+        async with pool.acquire() as conn:
+            archived = await conn.fetch('SELECT department_key,name FROM org_departments WHERE NOT is_active ORDER BY sort_order')
+        items = [(r['name'],f"org_dp:restore:{r['department_key']}") for r in archived]
+        prompt = 'Архив департаментов. Выбери департамент для восстановления:' if items else 'Архив департаментов пуст.'
+    elif action in ('rename','archive'):
+        items = department_items(action)
+        prompt = 'Какой департамент нужно переименовать?' if action == 'rename' else 'Какой департамент нужно архивировать?'
+    else:
+        await callback.answer('Неизвестное действие.',show_alert=True)
+        return
+    await callback.message.answer(prompt,reply_markup=org_keyboard(items+[('Отмена','admin_org_teams_menu')]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_dp:'))
+async def org_department_select_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    _,action,key=callback.data.split(':',2)
+    assert pool is not None
+    async with pool.acquire() as conn:
+        row=await conn.fetchrow('SELECT name,is_active FROM org_departments WHERE department_key=$1',key)
+    if not row or action not in ('rename','archive','restore') or row['is_active'] != (action != 'restore'):
+        await callback.answer('Выбор больше неактуален.',show_alert=True)
+        return
+    if action == 'rename':
+        await set_flow(callback.from_user.id,'admin_org_department','rename',cycle_key=key)
+        await callback.message.answer(f"Текущее название: {row['name']}.\n\nВведи новое название департамента.",
+            reply_markup=org_keyboard([('Отмена','admin_org_teams_menu')]))
+    else:
+        verb='Архивировать' if action=='archive' else 'Восстановить'
+        nonce=uuid4().hex[:16]
+        await set_flow(callback.from_user.id,'admin_org_confirm',f'dept_{action}',cycle_key=nonce,draft_text=key)
+        await callback.message.answer(f"{verb} департамент «{row['name']}»?",reply_markup=org_keyboard([
+            (f'Да, {verb.lower()}',f'org_dc:{nonce}'),('Отмена','admin_org_teams_menu')]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_dc:'))
+async def org_department_confirm_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    nonce=callback.data.split(':',1)[1]
+    flow=await get_flow(callback.from_user.id)
+    if not flow or flow['flow_type']!='admin_org_confirm' or flow['cycle_key']!=nonce or flow['step'] not in ('dept_archive','dept_restore'):
+        await callback.answer('Подтверждение устарело.',show_alert=True)
+        return
+    action=flow['step'].split('_',1)[1]
+    key=flow['draft_text']
+    assert pool is not None
+    async with pool.acquire() as conn:
+        ok,result=await change_department(conn,callback.from_user.id,action,key=key)
+    await clear_org_dialog(callback.from_user.id)
+    if ok:
+        await refresh_department_cache()
+        await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(result)
+    await send_org_departments(callback.message)
+    await callback.answer()
+
+
+async def list_org_teams(dept, active=True):
+    assert pool is not None
+    async with pool.acquire() as conn:
+        return await conn.fetch('''SELECT t.id,t.name, (SELECT COUNT(*) FROM users u
+            WHERE u.org_team_id=t.id AND u.deleted_at IS NULL) AS members
+            FROM org_teams t WHERE t.department_key=$1 AND t.is_active=$2 ORDER BY lower(t.name),t.id''',dept,active)
+
+
+async def send_org_team_list(message, dept):
+    teams=await list_org_teams(dept)
+    items=[(f"{r['name'][:52]} · {r['members']}",f"admin_org_team_view:{r['id']}") for r in teams]
+    items += [('Добавить команду',f'admin_org_team_add:{dept}'),('Переименовать команду',f'org_tp:rename:{dept}'),
+              ('Перенести команду',f'org_tp:move:{dept}'),('Архивировать команду',f'org_tp:archive:{dept}'),
+              ('Архив команд',f'org_tp:restore:{dept}'),('Назад','admin_org_teams_menu')]
+    await message.answer(f'{team_label(dept)}\n\nКоманды: {len(teams)} (число сотрудников рядом с названием, включая закрытые профили).',reply_markup=org_keyboard(items))
+
+
+@router.callback_query(F.data.startswith('admin_org_dept:'))
 async def admin_org_dept_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.', show_alert=True)
         return
-    dept = callback.data.split(":", 1)[1]
-    if dept not in REGISTRATION_TEAM_LABELS or dept == "external":
-        await callback.answer("Неизвестный департамент.", show_alert=True)
+    dept=callback.data.split(':',1)[1]
+    if dept not in REGISTRATION_TEAM_LABELS or dept=='external':
+        await callback.answer('Департамент недоступен.',show_alert=True)
         return
-    teams = await get_active_org_teams(dept)
-    rows = [
-        [InlineKeyboardButton(
-            text=row["name"][:64],
-            callback_data=f"admin_org_team_view:{row['id']}",
-        )]
-        for row in teams
-    ]
-    rows.append([InlineKeyboardButton(
-        text="Добавить команду", callback_data=f"admin_org_team_add:{dept}",
-    )])
-    rows.append([InlineKeyboardButton(
-        text="← К департаментам", callback_data="admin_org_teams_menu",
-    )])
-    await callback.message.answer(
-        f"{REGISTRATION_TEAM_LABELS[dept]}\n\nКоманд: {len(teams)}. "
-        "Нажми на команду, чтобы переименовать её.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+    await clear_org_dialog(callback.from_user.id)
+    await send_org_team_list(callback.message,dept)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_tp:'))
+async def org_team_pick_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    _,action,dept=callback.data.split(':',2)
+    if action not in ('rename','move','archive','restore') or dept not in REGISTRATION_TEAM_LABELS or dept=='external':
+        await callback.answer('Выбор больше неактуален.',show_alert=True)
+        return
+    await clear_org_dialog(callback.from_user.id)
+    teams=await list_org_teams(dept,active=action!='restore')
+    items=[(r['name'], f"org_ts:{action}:{r['id']}:{dept}") for r in teams]
+    prompts={'rename':'Какую команду переименовать?','move':'Какую команду перенести?','archive':'Какую команду архивировать?','restore':'Архив команд. Какую команду восстановить?'}
+    await callback.message.answer(prompts[action] if items else 'В этом списке нет команд.',
+        reply_markup=org_keyboard(items+[('Отмена',f'admin_org_dept:{dept}')]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_ts:'))
+async def org_team_select_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    _,action,team_id,dept=callback.data.split(':',3)
+    team_id=int(team_id)
+    assert pool is not None
+    async with pool.acquire() as conn:
+        row=await conn.fetchrow('SELECT name,is_active FROM org_teams WHERE id=$1 AND department_key=$2',team_id,dept)
+    if (not row or dept not in REGISTRATION_TEAM_LABELS or action not in ('rename','move','archive','restore')
+            or row['is_active'] != (action!='restore')):
+        await callback.answer('Выбор больше неактуален.',show_alert=True)
+        return
+    if action=='rename':
+        await set_flow(callback.from_user.id,'admin_org_team','waiting_rename_name',cycle_key=dept,recipient_id=team_id)
+        await callback.message.answer(f"Сейчас: {row['name']}.\nВведи новое название команды.",
+            reply_markup=org_keyboard([('Отмена',f'admin_org_dept:{dept}')]))
+    elif action=='move':
+        await set_flow(callback.from_user.id,'admin_org_move','destination',cycle_key=dept,recipient_id=team_id)
+        items=[(label,f'org_mt:{team_id}:{key}') for key,label in REGISTRATION_TEAM_LABELS.items() if key not in ('external',dept)]
+        await callback.message.answer(f"Куда перенести команду «{row['name']}» вместе с её сотрудниками?",
+            reply_markup=org_keyboard(items+[('Отмена',f'admin_org_dept:{dept}')]))
+    else:
+        verb='Архивировать' if action=='archive' else 'Восстановить'
+        nonce=uuid4().hex[:16]
+        await set_flow(callback.from_user.id,'admin_org_confirm',f'team_{action}',cycle_key=nonce,recipient_id=team_id,draft_text=dept)
+        await callback.message.answer(f"{verb} команду «{row['name']}»?",reply_markup=org_keyboard([
+            (f'Да, {verb.lower()}',f'org_tc:{nonce}'),('Отмена',f'admin_org_dept:{dept}')]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_tc:'))
+async def org_team_confirm_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    nonce=callback.data.split(':',1)[1]
+    flow=await get_flow(callback.from_user.id)
+    if not flow or flow['flow_type']!='admin_org_confirm' or flow['cycle_key']!=nonce or flow['step'] not in ('team_archive','team_restore'):
+        await callback.answer('Подтверждение устарело.',show_alert=True)
+        return
+    action=flow['step'].split('_',1)[1]
+    dept,team_id=flow['draft_text'],flow['recipient_id']
+    assert pool is not None
+    async with pool.acquire() as conn:
+        ok,result=await change_org_team(conn,callback.from_user.id,action,dept,team_id)
+    await clear_org_dialog(callback.from_user.id)
+    if ok:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(result)
+    if dept in REGISTRATION_TEAM_LABELS:
+        await send_org_team_list(callback.message,dept)
+    else:
+        await send_org_departments(callback.message)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_mt:'))
+async def org_move_destination_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    _,team_id,dest=callback.data.split(':',2)
+    flow=await get_flow(callback.from_user.id)
+    if not flow or flow['flow_type']!='admin_org_move' or flow['step']!='destination' or flow['recipient_id']!=int(team_id) or dest not in REGISTRATION_TEAM_LABELS or dest in ('external',flow['cycle_key']):
+        await callback.answer('Выбор больше неактуален.',show_alert=True)
+        return
+    await set_flow(callback.from_user.id,'admin_org_move','confirm',cycle_key=flow['cycle_key'],recipient_id=int(team_id),draft_text=dest)
+    await callback.message.answer(f"Перенести команду и всех её сотрудников из «{team_label(flow['cycle_key'])}» в «{team_label(dest)}»?",
+        reply_markup=org_keyboard([('Да, перенести',f'org_mc:{team_id}:{dest}'),('Отмена',f"admin_org_dept:{flow['cycle_key']}")]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('org_mc:'))
+async def org_move_confirm_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    _,team_id,dest=callback.data.split(':',2)
+    flow=await get_flow(callback.from_user.id)
+    if not flow or flow['flow_type']!='admin_org_move' or flow['step']!='confirm' or flow['recipient_id']!=int(team_id) or flow['draft_text']!=dest:
+        await callback.answer('Выбор больше неактуален.',show_alert=True)
+        return
+    assert pool is not None
+    async with pool.acquire() as conn:
+        ok,result=await change_org_team(conn,callback.from_user.id,'move',flow['cycle_key'],int(team_id),destination=dest)
+    await clear_flow(callback.from_user.id)
+    if ok:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer(result)
+    dept=dest if ok else flow['cycle_key']
+    if dept in REGISTRATION_TEAM_LABELS:
+        await send_org_team_list(callback.message,dept)
+    else:
+        await send_org_departments(callback.message)
     await callback.answer()
 
 
@@ -5549,7 +5850,7 @@ async def admin_org_team_view_callback(callback: CallbackQuery) -> None:
         """, team_id)
         members = await conn.fetchval("""
             SELECT COUNT(*) FROM users WHERE org_team_id=$1
-              AND deleted_at IS NULL AND removed_by_admin=0
+              AND deleted_at IS NULL
         """, team_id)
     if not team:
         await callback.answer("Команда больше недоступна.", show_alert=True)
@@ -5560,9 +5861,6 @@ async def admin_org_team_view_callback(callback: CallbackQuery) -> None:
         f"Департамент: {REGISTRATION_TEAM_LABELS.get(dept, dept)}\n"
         f"Сотрудников: {members}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(
-                text="Переименовать", callback_data=f"admin_org_team_rename:{team_id}",
-            )],
             [InlineKeyboardButton(
                 text="← К командам", callback_data=f"admin_org_dept:{dept}",
             )],
@@ -5699,16 +5997,18 @@ async def admin_org_assign_set_callback(callback: CallbackQuery) -> None:
         return
     assert pool is not None
     async with pool.acquire() as conn:
-        assigned = await conn.fetchrow("""
-            UPDATE users AS u
-            SET org_team_id=t.id, updated_at=NOW()
-            FROM org_teams AS t
-            WHERE u.user_id=$1 AND t.id=$2
-              AND u.team=t.department_key AND t.is_active=TRUE
-              AND u.status IN ('active', 'paused', 'pending_activation')
-              AND u.deleted_at IS NULL AND u.removed_by_admin=0
-            RETURNING t.name
-        """, target_id, team_id)
+        async with conn.transaction():
+            await lock_org(conn)
+            assigned = await conn.fetchrow("""
+                UPDATE users AS u
+                SET org_team_id=t.id, updated_at=NOW()
+                FROM org_teams AS t
+                WHERE u.user_id=$1 AND t.id=$2
+                  AND u.team=t.department_key AND t.is_active=TRUE
+                  AND u.status IN ('active', 'paused', 'pending_activation')
+                  AND u.deleted_at IS NULL AND u.removed_by_admin=0
+                RETURNING t.name
+            """, target_id, team_id)
     if not assigned:
         await callback.answer(
             "Нельзя назначить: команда или департамент изменились.", show_alert=True,
@@ -5811,7 +6111,7 @@ async def send_admin_user_card(message: Message, user_id: int, viewer_id: int) -
         and user["removed_by_admin"] == 0
     )
     nested_team_name = None
-    if can_assign_org_team and user["org_team_id"] is not None:
+    if user["org_team_id"] is not None:
         assert pool is not None
         async with pool.acquire() as conn:
             nested_team_name = await conn.fetchval(
@@ -5821,8 +6121,16 @@ async def send_admin_user_card(message: Message, user_id: int, viewer_id: int) -
 
     org_team_line = (
         f"Команда: {nested_team_name or 'не выбрана'}\n"
-        if can_assign_org_team else ""
+        if can_assign_org_team or nested_team_name else ""
     )
+    access_note = ""
+    if user["status"] == "access_denied":
+        reason = user["access_denied_reason_text"] or {"admin_revoked":"Доступ закрыт администратором (детали не сохранены)", "activation_rejected":"Заявка не одобрена", "thanks_moderation_abuse":"Нарушение правил благодарностей"}.get(user["access_denied_reason"], user["access_denied_reason"] or "не указана")
+        denied_at = user["access_denied_at"]
+        date = denied_at.astimezone(TZ).strftime("%d.%m.%Y %H:%M МСК") if denied_at else "не указана"
+        actor = await get_user(user["access_denied_by"]) if user["access_denied_by"] is not None else None
+        actor_name = clean_name(actor["display_name"]) if actor else str(user["access_denied_by"] or "не указан")
+        access_note = f"Причина закрытия: {reason}\nДата закрытия: {date}\nИнициатор: {actor_name}\n"
     buttons = []
     if user["status"] == "access_denied":
         buttons.append([InlineKeyboardButton(text="Вернуть доступ", callback_data=f"admin_restore:{user_id}")])
@@ -5870,13 +6178,14 @@ async def send_admin_user_card(message: Message, user_id: int, viewer_id: int) -
 
     await message.answer(
         "Карточка пользователя\n\n"
-        f"{profile_title(user)}\n"
+        f"{clean_name(user['display_name'])}\n"
         f"Telegram: {username}\n"
         f"Отвечает за: {responsibility}\n"
         f"Департамент: {team}\n"
         f"{org_team_line}"
         f"Статус: {admin_status_label(user)}\n"
-        f"Роль: {user['role']}\n"
+        f"Роль: {role_label('owner' if user_id == ADMIN_ID else user['role'])}\n"
+        f"{access_note}"
         f"Регистрация: {created}\n\n"
         f"Эта неделя: {response}\n"
         f"Участий в Ristretto: {metrics['weeks']}\n"
@@ -6184,104 +6493,120 @@ async def admin_user_callback(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("admin_remove:"))
 async def admin_remove_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.', show_alert=True)
         return
-
-    user_id = int(callback.data.split(":", 1)[1])
-    user = await get_user(user_id)
-    if not user or user["status"] == "self_deleted":
-        await callback.answer("Пользователь недоступен.", show_alert=True)
+    user_id=int(callback.data.split(':',1)[1])
+    user=await get_user(user_id)
+    if user_id==ADMIN_ID or not user or user['status'] not in ('active','paused','pending_activation') or user['deleted_at'] is not None:
+        await callback.answer('Нельзя закрыть доступ этому пользователю.',show_alert=True)
         return
-    if user_id == ADMIN_ID:
-        await callback.answer("Нельзя закрыть доступ владельцу.", show_alert=True)
-        return
-
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Да, закрыть доступ", callback_data=f"admin_remove_confirm:{user_id}")],
-        [InlineKeyboardButton(text="Отмена", callback_data="admin_remove_cancel")],
-    ])
-    await callback.message.answer(
-        f"Закрыть доступ для {clean_name(user['display_name'])}?",
-        reply_markup=keyboard,
-    )
+    nonce=uuid4().hex[:16]
+    await set_flow(callback.from_user.id,'admin_access_close','reason',cycle_key=nonce,recipient_id=user_id)
+    await callback.message.answer(f"Укажи причину закрытия доступа для {clean_name(user['display_name'])} (до 400 символов). Сотрудник её не увидит.",
+        reply_markup=org_keyboard([('Отмена',f'admin_access_cancel:{nonce}')]))
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("admin_remove_confirm:"))
-async def admin_remove_confirm_callback(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith('admin_access_commit:'))
+async def admin_access_commit_callback(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.',show_alert=True)
         return
-
-    user_id = int(callback.data.split(":", 1)[1])
-    removed = await remove_user_by_admin(user_id)
-    if removed:
-        await audit_admin_action(callback.from_user.id, "revoke_access", user_id, "user", user_id)
-        await refresh_admin_cache()
-        await callback.message.edit_text("Доступ пользователю закрыт.")
+    nonce=callback.data.split(':',1)[1]
+    flow=await get_flow(callback.from_user.id)
+    if not flow or flow['flow_type']!='admin_access_close' or flow['step']!='confirm' or flow['cycle_key']!=nonce:
+        await callback.answer('Подтверждение устарело.',show_alert=True)
+        return
+    user_id=flow['recipient_id']
+    ok=await remove_user_by_admin(user_id,callback.from_user.id,flow['draft_text'] or '')
+    current=await get_flow(callback.from_user.id)
+    if current and current['flow_type']=='admin_access_close' and current['cycle_key']==nonce:
+        await clear_flow(callback.from_user.id)
+    await callback.message.edit_text('Доступ пользователю закрыт.' if ok else 'Не удалось закрыть доступ: статус уже изменился.')
+    if ok:
         try:
-            await safe_send_message(user_id, access_denied_message())
+            await safe_send_message(user_id,access_denied_message())
         except Exception:
-            logging.exception("Не удалось сообщить пользователю о закрытии доступа")
-    else:
-        await callback.message.edit_text("Не удалось закрыть доступ пользователю.")
+            logging.exception('Не удалось сообщить пользователю о закрытии доступа')
     await callback.answer()
 
 
-@router.callback_query(F.data == "admin_remove_cancel")
-async def admin_remove_cancel_callback(callback: CallbackQuery) -> None:
+@router.callback_query(F.data.startswith('admin_access_cancel:'))
+async def admin_access_cancel_callback(callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.',show_alert=True)
         return
-    await callback.message.edit_text("Действие отменено.")
+    flow=await get_flow(callback.from_user.id)
+    if not flow or flow['flow_type']!='admin_access_close' or flow['cycle_key']!=callback.data.split(':',1)[1]:
+        await callback.answer('Диалог уже завершён.',show_alert=True)
+        return
+    await clear_flow(callback.from_user.id)
+    await callback.message.edit_text('Действие отменено.')
     await callback.answer()
 
 
-async def restore_denied_user(user_id: int) -> bool:
+@router.callback_query(F.data.startswith('admin_remove_confirm:'))
+@router.callback_query(F.data == 'admin_remove_cancel')
+async def old_admin_remove_callback(callback: CallbackQuery):
+    await callback.answer('Эта кнопка устарела. Открой карточку сотрудника заново.',show_alert=True)
+
+
+async def restore_denied_user(user_id: int, actor_id: int) -> str | None:
+    if not is_admin(actor_id) or user_id == ADMIN_ID:
+        return None
     assert pool is not None
     async with pool.acquire() as conn:
-        result = await conn.execute("""
-            UPDATE users
-            SET status='pending_activation',
-                active=0,
-                removed_by_admin=0,
-                name_confirmed=0,
-                team=NULL,
-                responsibility_text=NULL,
-                onboarding_step='name',
-                profile_migration_required=0,
-                access_denied_reason='admin_restore_pending',
-                access_denied_at=NULL,
-                updated_at=NOW()
-            WHERE user_id=$1
-              AND status='access_denied'
-        """, user_id)
-    return result.endswith("1")
+        async with conn.transaction():
+            user=await conn.fetchrow("SELECT * FROM users WHERE user_id=$1 AND status='access_denied' AND deleted_at IS NULL FOR UPDATE",user_id)
+            if not user:
+                return None
+            status=restored_status(dict(user))
+            await conn.execute("""UPDATE users SET status=$2,active=$3,role='user',removed_by_admin=0,
+                confirmed_cycle=NULL, delivery_available=1, last_delivery_error_at=NULL,
+                access_denied_at=NULL,access_denied_reason=NULL,access_denied_reason_text=NULL,access_denied_by=NULL,
+                access_denied_previous_status=NULL, updated_at=NOW()
+                WHERE user_id=$1""",user_id,status,int(status=='active'))
+            await conn.execute('DELETE FROM user_flows WHERE user_id=$1',user_id)
+            await conn.execute("""INSERT INTO admin_audit_log
+                (admin_user_id,action,target_user_id,object_type,object_id,metadata,created_at)
+                VALUES($1,'restore_access',$2,'user',$2,$3::jsonb,NOW())""",actor_id,user_id,
+                json.dumps({'restored_status':status,'previous_reason':user['access_denied_reason_text'] or user['access_denied_reason']},ensure_ascii=False))
+    await refresh_admin_cache()
+    await sync_chat_commands(user_id)
+    return status
 
 
-@router.callback_query(F.data.startswith("admin_restore:"))
+@router.callback_query(F.data.startswith('admin_restore:'))
 async def admin_restore_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.',show_alert=True)
         return
-
-    user_id = int(callback.data.split(":", 1)[1])
-    restored = await restore_denied_user(user_id)
+    user_id=int(callback.data.split(':',1)[1])
+    restored=await restore_denied_user(user_id,callback.from_user.id)
     if not restored:
-        await callback.answer("Статус уже изменился.", show_alert=True)
+        await callback.answer('Статус уже изменился.',show_alert=True)
         return
-
-    await audit_admin_action(callback.from_user.id, "restore_access", user_id, "user", user_id)
-    await callback.message.answer("Пользователь переведён на восстановление доступа.")
+    await callback.message.answer('Доступ восстановлен, автоматические сообщения включены.' if restored=='active' else 'Заявка возвращена на активацию: пользователь ещё не проходил модерацию.')
     try:
-        await safe_send_message(
-            user_id,
-            "Ты можешь вернуться к Random Ristretto.\n\n"
-            "Для начала обновим профиль — всего три коротких шага.\n\n"
-            "Отправь /start.",
-        )
+        if restored=='active':
+            await safe_send_message(user_id,'Ты снова в Random Ristretto!\n\nДоступ восстановлен, автоматические сообщения снова включены.\n\nНа всякий случай проверь информацию о себе — возможно, за время отсутствия что-то изменилось.',
+                reply_markup=org_keyboard([('Проверить мой профиль','restored_show_profile')]))
+        else:
+            await safe_send_message(user_id,'Ты снова можешь открыть Random Ristretto. Отправь /start, чтобы продолжить оформление заявки.')
+    except TelegramForbiddenError:
+        await deactivate_unreachable_user(user_id)
     except Exception:
-        logging.exception("Не удалось сообщить пользователю о восстановлении доступа")
+        logging.exception('Не удалось сообщить пользователю о восстановлении доступа')
+    await callback.answer()
+
+
+@router.callback_query(F.data == 'restored_show_profile')
+async def restored_show_profile_callback(callback: CallbackQuery):
+    user=await get_user(callback.from_user.id)
+    if not user or user['status'] not in ('active','paused') or user['deleted_at'] is not None or user['removed_by_admin']:
+        await callback.answer('Профиль недоступен.',show_alert=True)
+        return
+    await show_profile(callback.message,user)
     await callback.answer()
 
 
@@ -6442,6 +6767,7 @@ async def set_user_role(target_user_id: int, role: str, actor_id: int) -> tuple[
         await configure_bot_commands()
     except Exception:
         logging.exception("Не удалось обновить меню команд после изменения роли")
+    await sync_chat_commands(target_user_id)
     return True, "Роль администратора добавлена." if role == "admin" else "Роль администратора снята."
 
 
@@ -6464,7 +6790,7 @@ async def admin_roles_menu_callback(callback: CallbackQuery) -> None:
             WHERE role='user' AND status='active' AND active=1 AND deleted_at IS NULL
             ORDER BY LOWER(COALESCE(display_name, ''))
         """)
-    lines = ["Администраторы"] + [f"• {clean_name(row['display_name'])} · {row['role']}" for row in admins]
+    lines = ["Администраторы"] + [f"• {clean_name(row['display_name'])} · {role_label(row['role'])}" for row in admins]
     buttons = [[InlineKeyboardButton(text=f"Добавить · {clean_name(row['display_name'])}"[:60], callback_data=f"admin_role_add:{row['user_id']}")] for row in candidates]
     await callback.message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None)
     await callback.answer()
@@ -6494,7 +6820,7 @@ async def admin_audit_menu_callback(callback: CallbackQuery) -> None:
     assert pool is not None
     async with pool.acquire() as conn:
         rows = await conn.fetch("""
-            SELECT a.action, a.created_at,
+            SELECT a.action, a.created_at, a.metadata->>'reason' AS reason,
                    actor.display_name AS actor_name,
                    target.display_name AS target_name
             FROM admin_audit_log a
@@ -6511,8 +6837,10 @@ async def admin_audit_menu_callback(callback: CallbackQuery) -> None:
             when = row["created_at"].astimezone(TZ).strftime("%d.%m %H:%M")
             actor = clean_name(row["actor_name"])
             target = f" · {clean_name(row['target_name'])}" if row["target_name"] else ""
-            lines.append(f"• {when} · {actor} · {row['action']}{target}")
-        await callback.message.answer("\n".join(lines))
+            reason = f" · Причина: {row['reason']}" if row['reason'] and row['action']=="revoke_access" else ""
+            lines.append(f"• {when} · {actor} · {row['action']}{target}{reason}")
+        for chunk in split_long_text("\n".join(lines), 1800):
+            await callback.message.answer(chunk)
     await callback.answer()
 
 
@@ -6998,6 +7326,27 @@ async def flow_message_handler(message: Message) -> None:
         else:
             await message.answer('Этот диалог уже завершён. Начать снова можно через /suggest.')
         return
+    if admin_flow and admin_flow['flow_type']=='admin_access_close':
+        if not is_admin(message.from_user.id):
+            await clear_flow(message.from_user.id)
+            await message.answer('Нет доступа.')
+            return
+        if admin_flow['step']!='reason':
+            await message.answer('Используй кнопки подтверждения или отмены.')
+            return
+        if not 1 <= len(text) <= 400:
+            await message.answer('Укажи причину длиной до 400 символов.')
+            return
+        target=await get_user(admin_flow['recipient_id'])
+        if not target or target['status'] not in ('active','paused','pending_activation'):
+            await clear_flow(message.from_user.id)
+            await message.answer('Карточка больше недоступна.')
+            return
+        nonce=admin_flow['cycle_key']
+        await set_flow(message.from_user.id,'admin_access_close','confirm',cycle_key=nonce,recipient_id=admin_flow['recipient_id'],draft_text=text)
+        await message.answer(f"Закрыть доступ для {clean_name(target['display_name'])}?\nПричина (только для администраторов): {text}",
+            reply_markup=org_keyboard([('Да, закрыть доступ',f'admin_access_commit:{nonce}'),('Отмена',f'admin_access_cancel:{nonce}')]))
+        return
     if admin_flow and admin_flow["flow_type"] == "admin_user_search":
         if not is_admin(message.from_user.id):
             await clear_flow(message.from_user.id)
@@ -7198,79 +7547,47 @@ async def flow_message_handler(message: Message) -> None:
         await message.answer("Используй кнопки подтверждения или отмены под предпросмотром.")
         return
 
-    # Создание и переименование команд сотрудниками с ролью администратора.
-    team_flow = await get_flow(message.from_user.id)
-    if team_flow and team_flow["flow_type"] == "admin_org_team":
+    # Organization edits are scoped to a persistent dialog and checked again in the DB.
+    org_flow = await get_flow(message.from_user.id)
+    if org_flow and org_flow['flow_type'] in ('admin_org_department','admin_org_team','admin_org_move','admin_org_confirm'):
         if not is_admin(message.from_user.id):
             await clear_flow(message.from_user.id)
-            await message.answer("Нет доступа.")
+            await message.answer('Нет доступа.')
             return
-        name = " ".join(text.split())
-        if "\n" in text or not 2 <= len(name) <= 100:
-            await message.answer("Название — одна строка от 2 до 100 символов.")
+        if org_flow['flow_type'] in ('admin_org_move','admin_org_confirm'):
+            await message.answer('Используй кнопки выбора, подтверждения или отмены.')
             return
-        dept = team_flow["cycle_key"]
-        if dept not in REGISTRATION_TEAM_LABELS or dept == "external":
-            await clear_flow(message.from_user.id)
-            await message.answer("Неизвестный департамент. Открой раздел команд снова.")
+        name=normalized_label(text)
+        if not name:
+            await message.answer('Название — одна строка от 2 до 100 символов.')
             return
-
         assert pool is not None
-        if team_flow["step"] == "waiting_add_name":
-            async with pool.acquire() as conn:
-                team_id = await conn.fetchval("""
-                    INSERT INTO org_teams (department_key, name)
-                    SELECT $1, $2
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM org_teams
-                        WHERE department_key=$1 AND is_active=TRUE
-                          AND LOWER(name)=LOWER($2)
-                    )
-                    RETURNING id
-                """, dept, name)
-            if team_id is None:
-                await message.answer("Такая команда уже существует. Введи другое название.")
+        if org_flow['flow_type']=='admin_org_department':
+            action=org_flow['step']
+            if action not in ('add','rename'):
+                await clear_flow(message.from_user.id)
+                await message.answer('Диалог устарел. Открой список департаментов.')
                 return
-            await audit_admin_action(
-                message.from_user.id, "admin_org_team_created",
-                object_type="org_team", object_id=team_id,
-            )
-            await clear_flow(message.from_user.id)
-            await message.answer(
-                f"Команда «{name}» создана в департаменте «{REGISTRATION_TEAM_LABELS[dept]}»."
-            )
-            return
-
-        if team_flow["step"] == "waiting_rename_name" and team_flow["recipient_id"]:
-            team_id = team_flow["recipient_id"]
             async with pool.acquire() as conn:
-                renamed = await conn.fetchrow("""
-                    UPDATE org_teams AS t
-                    SET name=$2, updated_at=NOW()
-                    WHERE t.id=$1 AND t.department_key=$3 AND t.is_active=TRUE
-                      AND NOT EXISTS (
-                          SELECT 1 FROM org_teams AS other
-                          WHERE other.department_key=$3 AND other.is_active=TRUE
-                            AND other.id <> $1 AND LOWER(other.name)=LOWER($2)
-                      )
-                    RETURNING t.id
-                """, team_id, name, dept)
-            if not renamed:
-                await message.answer(
-                    "Не удалось переименовать: название уже занято или команда недоступна. "
-                    "Введи другое название или нажми «Отмена»."
-                )
-                return
-            await audit_admin_action(
-                message.from_user.id, "admin_org_team_renamed",
-                object_type="org_team", object_id=team_id,
-            )
-            await clear_flow(message.from_user.id)
-            await message.answer(f"Команда переименована: «{name}». Участники сохранены.")
+                ok,result=await change_department(conn,message.from_user.id,action,key=org_flow['cycle_key'],name=name)
+            await message.answer(result)
+            if ok:
+                await clear_flow(message.from_user.id)
+                await refresh_department_cache()
+                await send_org_departments(message)
             return
-
-        await clear_flow(message.from_user.id)
-        await message.answer("Диалог команды сброшен. Открой раздел «Команды и подразделения».")
+        action={'waiting_add_name':'add','waiting_rename_name':'rename'}.get(org_flow['step'])
+        if not action:
+            await clear_flow(message.from_user.id)
+            await message.answer('Диалог устарел. Открой список команд.')
+            return
+        dept=org_flow['cycle_key']
+        async with pool.acquire() as conn:
+            ok,result=await change_org_team(conn,message.from_user.id,action,dept,org_flow['recipient_id'],name=name)
+        await message.answer(result)
+        if ok:
+            await clear_flow(message.from_user.id)
+            await send_org_team_list(message,dept)
         return
 
     # Новый онбординг и одноразовая миграция профиля хранят текущий шаг в users,
@@ -7572,6 +7889,7 @@ async def main() -> None:
     await init_db_pool()
     await init_db()
     await configure_bot_commands()
+    await reset_known_former_admin_menus()
 
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=False)
