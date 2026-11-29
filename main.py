@@ -17,6 +17,10 @@ from dotenv import load_dotenv
 from v2_foundation import ensure_v2_foundation
 from iteration2_admin import (ensure_admin_schema, lock_org, change_department, change_org_team,
                               restored_status, role_label, normalized_label, broadcast_status_message)
+from iteration2_ops import (week_start, week_key, shift_week, week_label, date_label,
+    valid_view_week, scheduled_friday, can_approve_week, next_job_time, JOB_SPECS,
+    JOB_STATUS, DIGEST_STATUS, AUDIT_CATEGORIES, audit_label, audit_where, audit_details,
+    audit_csv, safe_error, stage_test_allowed, telegram_chunks)
 from iteration2_ux import (NAME_PROMPT, NAME_ERROR, valid_full_name,
                            SUGGESTION_MAX_LENGTH, latest_suggestion_due, suggestion_batches)
 
@@ -25,6 +29,7 @@ from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (
     BotCommand,
+    BufferedInputFile,
     BotCommandScopeAllPrivateChats,
     BotCommandScopeChat,
     CallbackQuery,
@@ -77,6 +82,8 @@ dp = Dispatcher()
 router = Router()
 pool: asyncpg.Pool | None = None
 _send_lock = asyncio.Lock()
+_digest_delivery_lock = asyncio.Lock()
+_friday_delivery_lock = asyncio.Lock()
 _last_send_monotonic = 0.0
 
 ICEBREAKERS = [
@@ -345,27 +352,7 @@ def contact_name(user: asyncpg.Record | dict) -> str:
 
 
 def split_long_text(text: str, limit: int = 3500) -> list[str]:
-    if len(text) <= limit:
-        return [text]
-
-    chunks: list[str] = []
-    current: list[str] = []
-    current_length = 0
-
-    for line in text.splitlines():
-        addition = len(line) + 1
-        if current and current_length + addition > limit:
-            chunks.append("\n".join(current))
-            current = [line]
-            current_length = addition
-        else:
-            current.append(line)
-            current_length += addition
-
-    if current:
-        chunks.append("\n".join(current))
-
-    return chunks
+    return telegram_chunks(text, limit)
 
 
 async def require_admin(message: Message) -> bool:
@@ -581,6 +568,10 @@ async def init_db() -> None:
         # This does not switch the current user-facing UX to v2 yet.
         await ensure_v2_foundation(conn, ADMIN_ID)
         await ensure_admin_schema(conn, DEPARTMENT_SEEDS)
+        await conn.execute("""CREATE TABLE IF NOT EXISTS delivery_failure_log (
+            id BIGSERIAL PRIMARY KEY, job_name TEXT NOT NULL, cycle_key TEXT NOT NULL,
+            error_kind TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+        await conn.execute('CREATE INDEX IF NOT EXISTS idx_delivery_failure_job ON delivery_failure_log(job_name,cycle_key)')
         await backfill_match_relationships(conn)
 
     await refresh_admin_cache()
@@ -1289,6 +1280,15 @@ async def get_pending_broadcast_users(job_name: str, cycle_key: str):
         """, job_name, cycle_key)
 
 
+async def log_delivery_failure(job_name, cycle_key, error_kind):
+    try:
+        assert pool is not None
+        async with pool.acquire() as conn:
+            await conn.execute('INSERT INTO delivery_failure_log(job_name,cycle_key,error_kind) VALUES($1,$2,$3)',job_name,cycle_key,error_kind)
+    except Exception:
+        logging.exception('Не удалось записать диагностический счётчик доставки')
+
+
 async def send_broadcast(
     job_name: str,
     cycle_key: str,
@@ -1307,9 +1307,11 @@ async def send_broadcast(
             )
             await mark_broadcast_delivered(job_name, cycle_key, user["user_id"])
         except TelegramForbiddenError:
+            await log_delivery_failure(job_name, cycle_key, "forbidden")
             logging.warning("Пользователь %s заблокировал бота", user["user_id"])
             await deactivate_unreachable_user(user["user_id"])
         except Exception:
+            await log_delivery_failure(job_name, cycle_key, "error")
             failures += 1
             logging.exception("Не удалось отправить сообщение пользователю %s", user["user_id"])
 
@@ -1331,9 +1333,11 @@ async def send_broadcast_chunks(
                 await safe_send_message(user["user_id"], chunk)
             await mark_broadcast_delivered(job_name, cycle_key, user["user_id"])
         except TelegramForbiddenError:
+            await log_delivery_failure(job_name, cycle_key, "forbidden")
             logging.warning("Пользователь %s заблокировал бота", user["user_id"])
             await deactivate_unreachable_user(user["user_id"])
         except Exception:
+            await log_delivery_failure(job_name, cycle_key, "error")
             failures += 1
             logging.exception("Не удалось отправить дайджест пользователю %s", user["user_id"])
 
@@ -2686,8 +2690,10 @@ async def run_matching(cycle_key: str) -> None:
                 await safe_send_message(member["user_id"], text)
                 await mark_match_notified(group["group_id"], member["user_id"])
             except TelegramForbiddenError:
+                await log_delivery_failure('random_match', cycle_key, "forbidden")
                 await deactivate_unreachable_user(member["user_id"])
             except Exception:
+                await log_delivery_failure('random_match', cycle_key, "error")
                 failures += 1
                 logging.exception("Не удалось отправить результат мэтчинга")
 
@@ -2836,35 +2842,25 @@ def lookup_variants(query: str) -> set[str]:
 
 def thanks_mode_label(include_in_digest: int) -> str:
     if include_in_digest == 2:
-        return "анонимно, только в дайджест"
-    return "лично + в дайджест" if include_in_digest == 1 else "только лично"
+        return "только в дайджест (анонимно)"
+    return "лично + анонимно в дайджест" if include_in_digest == 1 else "только лично"
+
+
+def collection_week_by_time(now):
+    key = current_cycle(now)
+    return shift_week(key, 1) if now >= scheduled_friday(key, TZ, THANKS_DIGEST_HOUR) else key
 
 
 async def get_open_thanks_cycle() -> str:
-    now = datetime.now(TZ)
-    cycle_key = current_cycle(now)
-
-    # Friday 16:00 closes the collection window for the current weekly delivery.
-    # New thanks sent after that point belong to the next week's cycle even if
-    # the public digest is still waiting for approval.
-    if (
-        now.weekday() > THANKS_DIGEST_WEEKDAY
-        or (
-            now.weekday() == THANKS_DIGEST_WEEKDAY
-            and now.hour >= THANKS_DIGEST_HOUR
-        )
-    ):
-        return next_cycle(now)
-
+    key = collection_week_by_time(datetime.now(TZ))
     assert pool is not None
     async with pool.acquire() as conn:
-        status = await conn.fetchval(
-            "SELECT status FROM digest_runs WHERE cycle_key=$1",
-            cycle_key,
-        )
-    if status in {"approved", "published"}:
-        return next_cycle(now)
-    return cycle_key
+        for _ in range(8):
+            status = await conn.fetchval('SELECT status FROM digest_runs WHERE cycle_key=$1', key)
+            if status not in ('approved','published'):
+                return key
+            key = shift_week(key, 1)
+    raise RuntimeError('Не найден открытый цикл благодарностей')
 
 
 async def is_thanks_blocked(blocker_id: int, sender_id: int) -> bool:
@@ -2969,8 +2965,9 @@ def thanks_search_results_keyboard(users: list[asyncpg.Record]) -> InlineKeyboar
         InlineKeyboardButton(text="Искать ещё", callback_data="thanks_search_again")
     ])
     rows.append([
-        InlineKeyboardButton(text="Выбрать по команде", callback_data="thanks_browse_teams")
+        InlineKeyboardButton(text="Найти коллегу по департаменту", callback_data="thanks_browse_teams")
     ])
+    rows.append([InlineKeyboardButton(text="Поблагодарить команду или группу", callback_data="thanks_group_start")])
     rows.append([
         InlineKeyboardButton(text="Отмена", callback_data="thanks_cancel")
     ])
@@ -3020,8 +3017,8 @@ def thanks_visibility_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="Только лично", callback_data="thanks_mode:private")],
-            [InlineKeyboardButton(text="Лично + в дайджест", callback_data="thanks_mode:digest")],
-            [InlineKeyboardButton(text="Анонимно, только в дайджест", callback_data="thanks_mode:anonymous_digest")],
+            [InlineKeyboardButton(text="Лично + анонимно в дайджест", callback_data="thanks_mode:digest")],
+            [InlineKeyboardButton(text="Только в дайджест (анонимно)", callback_data="thanks_mode:anonymous_digest")],
             [InlineKeyboardButton(text="Отмена", callback_data="thanks_cancel")],
         ]
     )
@@ -3075,30 +3072,16 @@ def thanks_moderation_keyboard(thanks_id: int) -> InlineKeyboardMarkup:
 
 
 def digest_review_keyboard(cycle_key: str, status: str) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(
-            text="Предпросмотр",
-            callback_data=f"digest_preview:{cycle_key}",
-        )],
-        [InlineKeyboardButton(
-            text="Модерация",
-            callback_data=f"digest_moderate:{cycle_key}",
-        )],
-    ]
-    if status == "draft":
-        rows.append([
-            InlineKeyboardButton(
-                text="Готово к публикации",
-                callback_data=f"digest_approve:{cycle_key}",
-            )
-        ])
-    elif status == "approved":
-        rows.append([
-            InlineKeyboardButton(
-                text="Вернуть в модерацию",
-                callback_data=f"digest_return:{cycle_key}",
-            )
-        ])
+    rows = week_navigation('highlights_week', cycle_key)
+    rows.insert(0, [InlineKeyboardButton(text='Предпросмотр дайджеста', callback_data=f'digest_preview:{cycle_key}')])
+    if status == 'draft':
+        rows.insert(1, [InlineKeyboardButton(text='Модерация благодарностей', callback_data=f'digest_moderate:{cycle_key}')])
+        if can_approve_week(cycle_key, datetime.now(TZ), THANKS_REVIEW_HOUR):
+            rows.insert(2, [InlineKeyboardButton(text='Утвердить выпуск', callback_data=f'digest_approve:{cycle_key}')])
+    elif status == 'approved':
+        rows.insert(1, [InlineKeyboardButton(text='Вернуть в модерацию', callback_data=f'digest_return:{cycle_key}')])
+        if datetime.now(TZ) >= scheduled_friday(cycle_key, TZ, THANKS_DIGEST_HOUR):
+            rows.insert(2, [InlineKeyboardButton(text='Опубликовать утверждённый выпуск', callback_data=f'digest_publish:{cycle_key}')])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -3211,10 +3194,8 @@ async def thanks_group_send_callback(callback: CallbackQuery) -> None:
             if not allowed:
                 await callback.answer("Отправка сейчас недоступна.", show_alert=True)
                 return
-            digest_status = await conn.fetchval(
-                "SELECT status FROM digest_runs WHERE cycle_key=$1", flow["cycle_key"]
-            )
-            if digest_status in {"approved", "published"}:
+            digest_status = await lock_digest_row(conn, flow['cycle_key'])
+            if digest_status in {"approved", "published"} or week_start(flow['cycle_key']) < week_start(collection_week_by_time(datetime.now(TZ))):
                 await callback.answer(
                     "Дайджест уже закрыт. Начни новую благодарность через /thanks.",
                     show_alert=True,
@@ -3590,11 +3571,8 @@ async def save_thanks_from_flow(user_id: int, flow: asyncpg.Record) -> int | Non
             ):
                 return None
 
-            digest_status = await conn.fetchval(
-                "SELECT status FROM digest_runs WHERE cycle_key=$1",
-                locked["cycle_key"],
-            )
-            if digest_status in {"approved", "published"}:
+            digest_status = await lock_digest_row(conn, locked['cycle_key'])
+            if digest_status in {"approved", "published"} or week_start(locked['cycle_key']) < week_start(collection_week_by_time(datetime.now(TZ))):
                 return None
 
             mode = int(locked["include_in_digest"] or 0)
@@ -3758,12 +3736,12 @@ async def thanks_block_callback(callback: CallbackQuery) -> None:
     assert pool is not None
     async with pool.acquire() as conn:
         row = await conn.fetchrow("""
-            SELECT id, recipient_id, sender_id, sender_name
+            SELECT id, recipient_id, sender_id, sender_name, personal_status
             FROM thanks
             WHERE id=$1
         """, thanks_id)
 
-    if not row or row["recipient_id"] != callback.from_user.id:
+    if not row or row['personal_status']!='delivered' or row["recipient_id"] != callback.from_user.id:
         await callback.answer("Эта кнопка недоступна.", show_alert=True)
         return
 
@@ -3838,6 +3816,7 @@ async def audit_admin_action(
     target_user_id: int | None = None,
     object_type: str | None = None,
     object_id: int | None = None,
+    metadata: dict | None = None,
 ) -> None:
     assert pool is not None
     async with pool.acquire() as conn:
@@ -3846,15 +3825,20 @@ async def audit_admin_action(
                 admin_user_id, action, target_user_id,
                 object_type, object_id, metadata, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, '{}'::jsonb, NOW())
-        """, admin_user_id, action, target_user_id, object_type, object_id)
+            VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
+        """, admin_user_id, action, target_user_id, object_type, object_id, json.dumps(metadata or {}, ensure_ascii=False))
 
 
 async def moderate_public_thanks(
     thanks_id: int,
     admin_id: int,
     action: str,
+    reason: str | None = None,
 ) -> tuple[bool, str]:
+    if not is_admin(admin_id):
+        return False, 'Нет доступа.'
+    if action == 'revoke' and not (reason and 1 <= len(reason.strip()) <= 400):
+        return False, 'Укажи причину закрытия доступа.'
     if action not in {"keep", "remove", "revoke"}:
         return False, "Неизвестное действие."
 
@@ -3865,18 +3849,23 @@ async def moderate_public_thanks(
                 "SELECT * FROM thanks WHERE id=$1 FOR UPDATE",
                 thanks_id,
             )
-            if not row or row["include_in_digest"] != 1:
-                return False, "Благодарность не найдена."
+            if not row or row['include_in_digest'] != 1 or row['public_status'] not in ('pending','approved'):
+                return False, 'Благодарность недоступна или уже обработана.'
+            if action == 'revoke' and row['sender_id'] == ADMIN_ID:
+                return False, 'Нельзя закрыть доступ владельцу бота.'
+            if not is_admin(admin_id):
+                return False, "Нет доступа."
 
-            digest_status = await conn.fetchval(
-                "SELECT status FROM digest_runs WHERE cycle_key=$1",
-                row["cycle_key"],
-            )
+            digest_status = await lock_digest_row(conn, row['cycle_key'])
             if digest_status == "published":
                 return False, "Этот выпуск уже опубликован."
             if digest_status == "approved":
                 return False, "Сначала верни выпуск в модерацию."
 
+            if action == 'revoke':
+                author = await conn.fetchrow('SELECT status,deleted_at FROM users WHERE user_id=$1 FOR UPDATE', row['sender_id'])
+                if not author or author['status'] not in ('active','paused','pending_activation') or author['deleted_at'] is not None:
+                    return False, 'Доступ автора уже изменён. Можно исключить только благодарность.'
             if action == "keep":
                 await conn.execute("""
                     UPDATE thanks
@@ -3919,11 +3908,12 @@ async def moderate_public_thanks(
                         removed_by_admin=1,
                         confirmed_cycle=NULL,
                         access_denied_at=NOW(),
-                        access_denied_reason='thanks_moderation_abuse', access_denied_reason_text=NULL,
+                        access_denied_reason='thanks_moderation_abuse', access_denied_reason_text=$3,
                         access_denied_by=$2, access_denied_previous_status=status,
                         updated_at=NOW()
                     WHERE user_id=$1
-                """, row["sender_id"], admin_id)
+                """, row["sender_id"], admin_id, reason.strip())
+                await conn.execute('DELETE FROM user_flows WHERE user_id=$1', row['sender_id'])
                 audit_action = "remove_digest_item_and_revoke"
 
             await conn.execute("""
@@ -3931,12 +3921,16 @@ async def moderate_public_thanks(
                     admin_user_id, action, target_user_id,
                     object_type, object_id, metadata, created_at
                 )
-                VALUES ($1, $2, $3, 'thanks', $4, '{}'::jsonb, NOW())
-            """, admin_id, audit_action, row["sender_id"], thanks_id)
+                VALUES ($1, $2, $3, 'thanks', $4, $5::jsonb, NOW())
+            """, admin_id, audit_action, row["sender_id"], thanks_id, json.dumps({'reason':reason.strip()} if action=='revoke' else {},ensure_ascii=False))
 
     if action == "revoke":
         await refresh_admin_cache()
         await sync_chat_commands(row["sender_id"])
+        try:
+            await safe_send_message(row['sender_id'],access_denied_message())
+        except Exception:
+            logging.exception('Не удалось отправить уведомление о закрытии доступа')
 
     if action == "keep":
         return True, "Оставлено в пятничных хайлайтах."
@@ -3974,13 +3968,51 @@ async def thanks_mod_remove_callback(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("thanks_mod_revoke:"))
 async def thanks_mod_revoke_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.',show_alert=True)
         return
-    thanks_id = int(callback.data.split(":", 1)[1])
-    ok, text = await moderate_public_thanks(thanks_id, callback.from_user.id, "revoke")
-    if ok:
-        await callback.message.edit_reply_markup(reply_markup=None)
-    await callback.message.answer(text)
+    await start_moderation_revoke(callback, 'person', int(callback.data.split(':',1)[1]))
+
+
+async def start_moderation_revoke(callback, kind, thanks_id):
+    assert pool is not None
+    table = 'thanks' if kind=='person' else 'group_thanks'
+    state = 'public_status' if kind=='person' else 'status'
+    async with pool.acquire() as conn:
+        item = await conn.fetchrow(f'SELECT t.sender_id,t.{state} AS state,t.cycle_key,u.display_name,u.status AS user_status FROM {table} t JOIN users u ON u.user_id=t.sender_id WHERE t.id=$1',thanks_id)
+    if not item or item['state'] not in ('pending','approved') or item['sender_id']==ADMIN_ID or item['user_status'] not in ('active','paused','pending_activation') or await get_digest_status(item['cycle_key']) in ('approved','published'):
+        await callback.answer('Закрытие доступа недоступно для этой благодарности.',show_alert=True)
+        return
+    nonce=uuid4().hex[:16]
+    await set_flow(callback.from_user.id,'admin_thanks_revoke','reason',cycle_key=nonce,recipient_id=thanks_id,target_group=kind)
+    await callback.message.answer(f"Укажи внутреннюю причину закрытия доступа для {clean_name(item['display_name'])} (до 400 символов). Сотрудник её не увидит.",reply_markup=org_keyboard([('Отмена',f'mod_revoke_cancel:{nonce}')]))
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('mod_revoke_cancel:'))
+@router.callback_query(F.data.startswith('mod_revoke_confirm:'))
+async def moderation_revoke_confirm_callback(callback):
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.',show_alert=True)
+        return
+    operation,nonce=callback.data.split(':',1)
+    flow=await get_flow(callback.from_user.id)
+    if not flow or flow['flow_type']!='admin_thanks_revoke' or flow['cycle_key']!=nonce:
+        await callback.answer('Подтверждение устарело.',show_alert=True)
+        return
+    if operation=='mod_revoke_cancel':
+        await clear_flow(callback.from_user.id)
+        await callback.message.edit_text('Действие отменено.')
+        await callback.answer()
+        return
+    if flow['step']!='confirm' or flow['target_group'] not in ('person','group'):
+        await callback.answer('Сначала укажи причину.',show_alert=True)
+        return
+    fn=moderate_public_thanks if flow['target_group']=='person' else moderate_group_thanks
+    ok,result=await fn(flow['recipient_id'],callback.from_user.id,'revoke',reason=flow['draft_text'])
+    current=await get_flow(callback.from_user.id)
+    if current and current['flow_type']=='admin_thanks_revoke' and current['cycle_key']==nonce:
+        await clear_flow(callback.from_user.id)
+    await callback.message.edit_text(result)
     await callback.answer()
 
 
@@ -3992,7 +4024,11 @@ def group_thanks_moderation_keyboard(thanks_id: int) -> InlineKeyboardMarkup:
     ])
 
 
-async def moderate_group_thanks(thanks_id: int, admin_id: int, action: str) -> tuple[bool, str]:
+async def moderate_group_thanks(thanks_id: int, admin_id: int, action: str, reason: str | None = None) -> tuple[bool, str]:
+    if not is_admin(admin_id):
+        return False, 'Нет доступа.'
+    if action == 'revoke' and not (reason and 1 <= len(reason.strip()) <= 400):
+        return False, 'Укажи причину закрытия доступа.'
     if action not in {"keep", "remove", "revoke"}:
         return False, "Неизвестное действие."
     assert pool is not None
@@ -4004,13 +4040,15 @@ async def moderate_group_thanks(thanks_id: int, admin_id: int, action: str) -> t
             )
             if not item or item["status"] not in {"pending", "approved"}:
                 return False, "Благодарность недоступна или уже обработана."
-            digest_status = await conn.fetchval(
-                "SELECT status FROM digest_runs WHERE cycle_key=$1", item["cycle_key"]
-            )
+            digest_status = await lock_digest_row(conn, item['cycle_key'])
             if digest_status in {"approved", "published"}:
                 return False, "Выпуск уже одобрен или опубликован."
             if action == "revoke" and item["sender_id"] == ADMIN_ID:
                 return False, "Нельзя закрыть доступ владельцу бота."
+            if action == 'revoke':
+                author = await conn.fetchrow('SELECT status,deleted_at FROM users WHERE user_id=$1 FOR UPDATE', item['sender_id'])
+                if not author or author['status'] not in ('active','paused','pending_activation') or author['deleted_at'] is not None:
+                    return False, 'Доступ автора уже изменён. Можно исключить только благодарность.'
             target_status = "approved" if action == "keep" else "removed"
             await conn.execute("""
                 UPDATE group_thanks
@@ -4024,21 +4062,26 @@ async def moderate_group_thanks(thanks_id: int, admin_id: int, action: str) -> t
                     UPDATE users SET status='access_denied', active=0, role='user',
                         removed_by_admin=1, confirmed_cycle=NULL,
                         access_denied_at=NOW(),
-                        access_denied_reason='thanks_moderation_abuse', access_denied_reason_text=NULL,
+                        access_denied_reason='thanks_moderation_abuse', access_denied_reason_text=$3,
                         access_denied_by=$2, access_denied_previous_status=status,
                         updated_at=NOW()
                     WHERE user_id=$1
-                """, item["sender_id"], admin_id)
+                """, item["sender_id"], admin_id, reason.strip())
+                await conn.execute('DELETE FROM user_flows WHERE user_id=$1', item['sender_id'])
                 with_admin_refresh = True
             await conn.execute("""
                 INSERT INTO admin_audit_log (
                     admin_user_id, action, target_user_id,
                     object_type, object_id, metadata, created_at
-                ) VALUES ($1, $2, $3, 'group_thanks', $4, '{}'::jsonb, NOW())
-            """, admin_id, "group_thanks_" + action, item["sender_id"], thanks_id)
+                ) VALUES ($1, $2, $3, 'group_thanks', $4, $5::jsonb, NOW())
+            """, admin_id, "group_thanks_" + action, item["sender_id"], thanks_id, json.dumps({'reason':reason.strip()} if action=='revoke' else {},ensure_ascii=False))
     if with_admin_refresh:
         await refresh_admin_cache()
         await sync_chat_commands(item["sender_id"])
+        try:
+            await safe_send_message(item['sender_id'],access_denied_message())
+        except Exception:
+            logging.exception('Не удалось отправить уведомление о закрытии доступа')
     return True, (
         "Оставлено в дайджесте." if action == "keep" else
         "Убрано из дайджеста." if action == "remove" else
@@ -4055,6 +4098,9 @@ async def group_thanks_moderate_callback(callback: CallbackQuery) -> None:
         return
     kind, id_text = callback.data.split(":", 1)
     action = kind.rsplit("_", 1)[-1]
+    if action == 'revoke':
+        await start_moderation_revoke(callback,'group',int(id_text))
+        return
     ok, result = await moderate_group_thanks(int(id_text), callback.from_user.id, action)
     if ok:
         await callback.message.edit_reply_markup(reply_markup=None)
@@ -4261,62 +4307,50 @@ async def get_digest_status(cycle_key: str) -> str | None:
         )
 
 
-async def build_public_digest_v2(cycle_key: str) -> str | None:
-    await reconcile_pending_thanks(cycle_key)
-
+async def build_public_digest_v2(cycle_key: str, historical: bool = False) -> str | None:
+    # No writes in preview. Reconciliation is performed by delivery/moderation, not navigation.
     assert pool is not None
     async with pool.acquire() as conn:
         people = list(await conn.fetch("""
-            SELECT
-                t.id, t.public_text, t.message_text,
-                recipient.display_name, recipient.team
-            FROM thanks t
-            JOIN users recipient ON recipient.user_id=t.recipient_id
-            WHERE t.cycle_key=$1
-              AND t.include_in_digest=1
-              AND t.public_status='approved'
-              AND recipient.status='active'
-              AND recipient.active=1
-              AND recipient.deleted_at IS NULL
-              AND recipient.removed_by_admin=0
+            SELECT t.id, t.public_text, t.message_text, recipient.display_name, recipient.team
+            FROM thanks t JOIN users recipient ON recipient.user_id=t.recipient_id
+            WHERE t.cycle_key=$1 AND t.include_in_digest=1
+              AND (($2::boolean AND t.public_status='published') OR
+                   (NOT $2 AND t.public_status='approved'
+                    AND recipient.status='active' AND recipient.active=1
+                    AND recipient.deleted_at IS NULL AND recipient.removed_by_admin=0
+                    AND NOT EXISTS (SELECT 1 FROM thanks_blocks b WHERE b.blocker_id=t.recipient_id
+                        AND b.blocked_sender_id=t.sender_id AND b.unblocked_at IS NULL)))
             ORDER BY t.id
-        """, cycle_key))
+        """, cycle_key, historical))
         groups = list(await conn.fetch("""
-            SELECT id, target_name, public_text
-            FROM group_thanks
-            WHERE cycle_key=$1 AND status='approved'
-            ORDER BY id
-        """, cycle_key))
+            SELECT g.id, g.target_name, g.public_text
+            FROM group_thanks g JOIN users sender ON sender.user_id=g.sender_id
+            WHERE g.cycle_key=$1 AND (($2::boolean AND g.status='published') OR
+                (NOT $2 AND g.status='approved' AND sender.status NOT IN ('self_deleted','access_denied')
+                  AND sender.deleted_at IS NULL AND sender.removed_by_admin=0))
+            ORDER BY g.id
+        """, cycle_key, historical))
+    return render_public_digest(cycle_key, people, groups)
 
-    items = [("person", row) for row in people] + [("group", row) for row in groups]
+
+def render_public_digest(cycle_key, people, groups):
+    items = [('person', row) for row in people] + [('group', row) for row in groups]
     if not items:
         return None
-
-    rng = random.Random(f"thanks-digest:{cycle_key}")
-    rng.shuffle(items)
-
-    parts = [
-        "Пятничные хайлайты спасибо 🤍\n\n"
-        "Собрал благодарности, которые коллегам было важно подсветить всей команде."
-    ]
+    random.Random(f'thanks-digest:{cycle_key}').shuffle(items)
+    parts = ['Пятничные хайлайты спасибо 🤍\n\nСобрал благодарности, которые коллегам было важно подсветить всей команде.']
     for kind, row in items:
-        if kind == "group":
-            parts.append(
-                f"Говорим спасибо команде или группе: {row['target_name']}\n"
-                f"«{row['public_text']}»"
-            )
-            continue
-        recipient_title = clean_name(row["display_name"])
-        label = team_label(row["team"])
-        if label:
-            recipient_title = f"{recipient_title} · {label}"
-        public_text = row["public_text"] or truncate_public_thanks(row["message_text"])
-        parts.append(
-            f"Говорим спасибо: {recipient_title}\n"
-            f"«{public_text}»"
-        )
-
-    return "\n\n".join(parts)
+        if kind == 'group':
+            parts.append(f"Говорим спасибо команде или группе: {row['target_name']}\n«{row['public_text']}»")
+        else:
+            title = clean_name(row['display_name'])
+            label = team_label(row['team'])
+            if label:
+                title += f' · {label}'
+            body = row['public_text'] or truncate_public_thanks(row['message_text'])
+            parts.append(f'Говорим спасибо: {title}\n«{body}»')
+    return '\n\n'.join(parts)
 
 async def prepare_friday_highlights(cycle_key: str) -> None:
     await reconcile_pending_thanks(cycle_key)
@@ -4336,6 +4370,11 @@ async def prepare_friday_highlights(cycle_key: str) -> None:
             WHERE cycle_key=$1 AND status IN ('pending', 'approved')
         """, cycle_key)
 
+    assert pool is not None
+    async with pool.acquire() as conn:
+        delivered = await conn.fetchval("SELECT 1 FROM broadcast_deliveries WHERE job_name='thanks_digest_prepare' AND cycle_key=$1 AND user_id=$2", cycle_key, ADMIN_ID)
+    if delivered:
+        return
     try:
         await safe_send_message(
             ADMIN_ID,
@@ -4344,62 +4383,56 @@ async def prepare_friday_highlights(cycle_key: str) -> None:
             "До публикации можно посмотреть выпуск и обработать всё, что ещё ждёт модерации.",
             reply_markup=digest_review_keyboard(cycle_key, status),
         )
+        await mark_broadcast_delivered('thanks_digest_prepare', cycle_key, ADMIN_ID)
     except Exception:
+        await log_delivery_failure('thanks_digest_prepare',cycle_key,'error')
         logging.exception("Не удалось отправить админу пятничный preview")
+        raise
 
 
-async def approve_digest(cycle_key: str, admin_id: int) -> tuple[bool, str]:
+async def approve_digest(cycle_key: str, admin_id: int, allow_early: bool = False) -> tuple[bool, str]:
+    if not is_admin(admin_id) or (allow_early and not is_owner(admin_id)):
+        return False, 'Нет доступа.'
+    if not allow_early and not can_approve_week(cycle_key, datetime.now(TZ), THANKS_REVIEW_HOUR):
+        return False, 'Утверждение откроется в пятницу в 15:00 МСК.'
     await reconcile_pending_thanks(cycle_key)
-    pending = await get_pending_public_moderation(cycle_key)
-    group_pending = await get_pending_group_moderation(cycle_key)
-    if pending or group_pending:
-        return False, f"Сначала обработай модерацию: осталось {len(pending) + group_pending}."
-
     assert pool is not None
     async with pool.acquire() as conn:
         async with conn.transaction():
-            status = await conn.fetchval(
-                "SELECT status FROM digest_runs WHERE cycle_key=$1 FOR UPDATE",
-                cycle_key,
-            )
-            if status is None:
-                await conn.execute("""
-                    INSERT INTO digest_runs (
-                        cycle_key, status, approved_by, approved_at,
-                        created_at, updated_at
-                    )
-                    VALUES ($1, 'approved', $2, NOW(), NOW(), NOW())
-                """, cycle_key, admin_id)
-            elif status == "published":
-                return False, "Выпуск уже опубликован."
-            else:
-                await conn.execute("""
-                    UPDATE digest_runs
-                    SET status='approved',
-                        approved_by=$2,
-                        approved_at=NOW(),
-                        updated_at=NOW()
-                    WHERE cycle_key=$1
-                """, cycle_key, admin_id)
+            status = await lock_digest_row(conn, cycle_key)
+            if status == 'published':
+                return False, 'Выпуск уже опубликован.'
+            if status == 'approved':
+                return False, 'Выпуск уже утверждён.'
+            pending = await conn.fetchval("""SELECT (SELECT COUNT(*) FROM thanks WHERE cycle_key=$1 AND include_in_digest=1 AND public_status='pending')
+                + (SELECT COUNT(*) FROM group_thanks WHERE cycle_key=$1 AND status='pending')""", cycle_key)
+            if pending:
+                return False, f'Сначала обработай модерацию: осталось {pending}.'
+            approved = await conn.fetchval("""SELECT (SELECT COUNT(*) FROM thanks WHERE cycle_key=$1 AND include_in_digest=1 AND public_status='approved')
+                + (SELECT COUNT(*) FROM group_thanks WHERE cycle_key=$1 AND status='approved')""", cycle_key)
+            if not approved and not allow_early:
+                return False, 'В выпуске пока нет одобренных благодарностей.'
+            await conn.execute("""UPDATE digest_runs SET status='approved', approved_by=$2, approved_at=NOW(), updated_at=NOW() WHERE cycle_key=$1""", cycle_key, admin_id)
+            await conn.execute("""INSERT INTO admin_audit_log (admin_user_id,action,object_type,metadata,created_at)
+                VALUES($1,'approve_digest','digest',jsonb_build_object('cycle_key',$2::text),NOW())""", admin_id,cycle_key)
+    return True, 'Готово к публикации.'
 
-            await conn.execute("""
-                INSERT INTO admin_audit_log (
-                    admin_user_id, action, object_type, object_id,
-                    metadata, created_at
-                )
-                VALUES (
-                    $1, 'approve_digest', 'digest', NULL,
-                    jsonb_build_object('cycle_key', $2::text), NOW()
-                )
-            """, admin_id, cycle_key)
 
-    return True, "Готово к публикации."
+async def lock_digest_row(conn, cycle_key):
+    await conn.execute("""INSERT INTO digest_runs(cycle_key,status,created_at,updated_at)
+        VALUES($1,'draft',NOW(),NOW()) ON CONFLICT(cycle_key) DO NOTHING""", cycle_key)
+    return await conn.fetchval('SELECT status FROM digest_runs WHERE cycle_key=$1 FOR UPDATE', cycle_key)
 
 
 async def return_digest_to_moderation(cycle_key: str, admin_id: int) -> tuple[bool, str]:
     if admin_id != ADMIN_ID:
         return False, "Вернуть выпуск в модерацию может только владелец."
 
+    async with _digest_delivery_lock:
+        return await _return_digest_to_moderation_locked(cycle_key, admin_id)
+
+
+async def _return_digest_to_moderation_locked(cycle_key, admin_id):
     assert pool is not None
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -4409,6 +4442,8 @@ async def return_digest_to_moderation(cycle_key: str, admin_id: int) -> tuple[bo
             )
             if status == "published":
                 return False, "Выпуск уже опубликован."
+            if await conn.fetchval('SELECT EXISTS(SELECT 1 FROM digest_deliveries WHERE cycle_key=$1)', cycle_key):
+                return False, 'Выпуск уже начал доставляться. Повтори публикацию, чтобы завершить доставку.'
             if status != "approved":
                 return False, "Выпуск уже в модерации."
 
@@ -4490,6 +4525,7 @@ async def send_personal_thanks(cycle_key: str) -> None:
                       AND personal_status='pending'
                 """, row["id"])
         except TelegramForbiddenError:
+            await log_delivery_failure('thanks_friday_delivery', cycle_key, "forbidden")
             await deactivate_unreachable_user(row["recipient_id"])
             assert pool is not None
             async with pool.acquire() as conn:
@@ -4500,6 +4536,7 @@ async def send_personal_thanks(cycle_key: str) -> None:
                       AND personal_status='pending'
                 """, row["id"])
         except Exception:
+            await log_delivery_failure('thanks_friday_delivery', cycle_key, "error")
             failures += 1
             logging.exception("Не удалось доставить личную благодарность %s", row["id"])
 
@@ -4523,10 +4560,16 @@ async def get_digest_recipients():
 
 
 async def publish_approved_digest(cycle_key: str) -> bool:
+    async with _digest_delivery_lock:
+        return await _publish_approved_digest_locked(cycle_key)
+
+
+async def _publish_approved_digest_locked(cycle_key: str) -> bool:
     status = await get_digest_status(cycle_key)
     if status != "approved":
         return False
 
+    await reconcile_pending_thanks(cycle_key)
     digest = await build_public_digest_v2(cycle_key)
     if not digest:
         assert pool is not None
@@ -4570,9 +4613,11 @@ async def publish_approved_digest(cycle_key: str) -> bool:
                         ON CONFLICT (cycle_key, user_id, part_no) DO NOTHING
                     """, cycle_key, recipient["user_id"], part_no)
             except TelegramForbiddenError:
+                await log_delivery_failure('thanks_friday_delivery', cycle_key, "forbidden")
                 await deactivate_unreachable_user(recipient["user_id"])
                 break
             except Exception:
+                await log_delivery_failure('thanks_friday_delivery', cycle_key, "error")
                 failures += 1
                 logging.exception(
                     "Не удалось доставить часть дайджеста пользователю %s",
@@ -4612,6 +4657,11 @@ async def publish_approved_digest(cycle_key: str) -> bool:
 
 
 async def friday_delivery(cycle_key: str) -> None:
+    async with _friday_delivery_lock:
+        await _friday_delivery_locked(cycle_key)
+
+
+async def _friday_delivery_locked(cycle_key):
     personal_error = None
     try:
         await send_personal_thanks(cycle_key)
@@ -4632,59 +4682,109 @@ async def friday_delivery(cycle_key: str) -> None:
 @router.callback_query(F.data.startswith("digest_preview:"))
 async def digest_preview_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.', show_alert=True)
         return
-
-    cycle_key = callback.data.split(":", 1)[1]
-    digest = await build_public_digest_v2(cycle_key)
-    if not digest:
-        await callback.message.answer("Для общего дайджеста пока нет одобренных благодарностей.")
-    else:
-        for chunk in split_long_text("ПРЕДПРОСМОТР\n\n" + digest):
-            await callback.message.answer(chunk)
+    key = callback.data.split(':', 1)[1]
+    if not valid_view_week(key, datetime.now(TZ)):
+        await callback.answer('Неделя недоступна.', show_alert=True)
+        return
+    await send_digest_preview(callback.message, key)
     await callback.answer()
+
+
+async def send_digest_preview(message, key):
+    status = await get_digest_status(key) or 'draft'
+    historical = status == 'published'
+    digest = await build_public_digest_v2(key, historical=historical)
+    if not digest:
+        await message.answer('Для этого выпуска нет ' + ('опубликованных' if historical else 'одобренных') + ' благодарностей.')
+    else:
+        header = 'АРХИВ (по сохранённым записям, текущие имена получателей) ' if historical else 'ПРЕДПРОСМОТР '
+        for chunk in split_long_text(header + date_label(scheduled_friday(key, TZ)) + '\n\n' + digest):
+            await message.answer(chunk)
+    await message.answer(f'Выпуск: {week_label(key)}', reply_markup=digest_review_keyboard(key, status))
 
 
 @router.callback_query(F.data.startswith("digest_moderate:"))
 async def digest_moderate_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.', show_alert=True)
         return
-    cycle_key = callback.data.split(":", 1)[1]
-    await send_pending_moderation_queue(callback.message, cycle_key)
+    key = callback.data.split(':', 1)[1]
+    if not valid_view_week(key, datetime.now(TZ)) or await get_digest_status(key) in ('approved','published'):
+        await callback.answer('Выпуск недоступен для модерации.', show_alert=True)
+        return
+    await send_pending_moderation_queue(callback.message, key)
+    await callback.message.answer('К выпуску', reply_markup=digest_review_keyboard(key, 'draft'))
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("digest_approve:"))
 async def digest_approve_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
+        await callback.answer('Нет доступа.', show_alert=True)
         return
+    key = callback.data.split(':', 1)[1]
+    if not can_approve_week(key, datetime.now(TZ), THANKS_REVIEW_HOUR):
+        await callback.answer('Утверждение откроется в пятницу в 15:00 МСК.', show_alert=True)
+        return
+    due = datetime.now(TZ) >= scheduled_friday(key, TZ, THANKS_DIGEST_HOUR)
+    text = 'Утвердить выпуск? Сбор благодарностей этой недели закроется.'
+    if due:
+        text += ' Плановое время наступило: выпуск будет отправлен.'
+    await callback.message.answer(text, reply_markup=org_keyboard([
+        ('Подтвердить', f'digest_approve_confirm:{key}'), ('Отмена', f'highlights_week:{key}')]))
+    await callback.answer()
 
-    cycle_key = callback.data.split(":", 1)[1]
-    ok, text = await approve_digest(cycle_key, callback.from_user.id)
+
+@router.callback_query(F.data.startswith('digest_approve_confirm:'))
+async def digest_approve_confirm_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    key = callback.data.split(':', 1)[1]
+    if not can_approve_week(key, datetime.now(TZ), THANKS_REVIEW_HOUR):
+        await callback.answer('Выпуск пока нельзя утверждать.', show_alert=True)
+        return
+    ok, text = await approve_digest(key, callback.from_user.id)
     await callback.message.answer(text)
-    if ok:
-        now = datetime.now(TZ)
-        if (
-            cycle_key == current_cycle(now)
-            and now.weekday() == THANKS_DIGEST_WEEKDAY
-            and now.hour >= THANKS_DIGEST_HOUR
-        ):
-            try:
-                published = await publish_approved_digest(cycle_key)
-                if published:
-                    await callback.message.answer("Пятничные хайлайты опубликованы.")
-            except Exception:
-                await callback.message.answer(
-                    "Выпуск одобрен, но публикация не завершилась. Проверь Railway Logs."
-                )
+    if ok and datetime.now(TZ) >= scheduled_friday(key, TZ, THANKS_DIGEST_HOUR):
+        try:
+            if await publish_approved_digest(key):
+                await callback.message.answer('Пятничные хайлайты опубликованы.')
+        except Exception:
+            await callback.message.answer('Выпуск одобрен, но публикация не завершилась. Повтори публикацию из меню выпуска.')
+    await send_highlights_menu(callback.message, key)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith('digest_publish:'))
+async def digest_publish_callback(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    key = callback.data.split(':', 1)[1]
+    now = datetime.now(TZ)
+    if not valid_view_week(key, now) or now < scheduled_friday(key, TZ, THANKS_DIGEST_HOUR):
+        await callback.answer('Время публикации ещё не наступило.', show_alert=True)
+        return
+    try:
+        published = await publish_approved_digest(key)
+        await callback.message.answer('Выпуск опубликован.' if published else 'Выпуск не утверждён или уже опубликован.')
+    except Exception:
+        await callback.message.answer('Публикация не завершилась. Проверь журнал ошибок.')
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("digest_return:"))
 async def digest_return_callback(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer('Только для владельца.', show_alert=True)
+        return
     cycle_key = callback.data.split(":", 1)[1]
+    if not valid_view_week(cycle_key, datetime.now(TZ)):
+        await callback.answer('Неделя недоступна.', show_alert=True)
+        return
     ok, text = await return_digest_to_moderation(
         cycle_key,
         callback.from_user.id,
@@ -4717,26 +4817,7 @@ async def send_thanks_reminder(cycle_key: str, delivery_job: str = "thanks_remin
 async def thanks_digest_preview_command(message: Message) -> None:
     if not await require_admin(message):
         return
-
-    cycle_key = current_cycle()
-    await ensure_digest_run(cycle_key)
-    digest = await build_public_digest_v2(cycle_key)
-
-    if not digest:
-        await message.answer("Для общего дайджеста пока нет одобренных благодарностей.")
-    else:
-        for chunk in split_long_text("ПРЕДПРОСМОТР\n\n" + digest):
-            await message.answer(chunk)
-
-    pending = await get_pending_public_moderation(cycle_key)
-    if pending:
-        await message.answer(
-            f"Ещё ждут модерации: {len(pending)}.",
-            reply_markup=digest_review_keyboard(
-                cycle_key,
-                await get_digest_status(cycle_key) or "draft",
-            ),
-        )
+    await send_digest_preview(message, current_cycle())
 
 
 @router.message(Command("thanks_digest_now"))
@@ -4744,7 +4825,11 @@ async def thanks_digest_now_command(message: Message) -> None:
     if not await require_admin(message):
         return
 
-    cycle_key = current_cycle()
+    now = datetime.now(TZ)
+    cycle_key = current_cycle(now)
+    if now < scheduled_friday(cycle_key, TZ, THANKS_DIGEST_HOUR):
+        await message.answer('Плановое время доставки ещё не наступило.')
+        return
     try:
         await friday_delivery(cycle_key)
         status = await get_digest_status(cycle_key)
@@ -4820,7 +4905,7 @@ async def get_admin_dashboard_counts(cycle_key: str) -> dict:
 
 async def send_admin_home(message: Message, user_id: int) -> None:
     search_flow = await get_flow(user_id)
-    if search_flow and search_flow["flow_type"] in {"admin_user_search","admin_org_department","admin_org_team","admin_org_move","admin_org_confirm","admin_access_close"}:
+    if search_flow and search_flow["flow_type"] in {"admin_user_search","admin_org_department","admin_org_team","admin_org_move","admin_org_confirm","admin_access_close","admin_thanks_revoke"}:
         await clear_flow(user_id)
     cycle_key = current_cycle()
     counts = await get_admin_dashboard_counts(cycle_key)
@@ -5440,7 +5525,7 @@ async def admin_profile_team_callback(callback: CallbackQuery) -> None:
     if not await set_profile_team(target_id, team):
         await callback.answer("Департамент больше недоступен. Открой карточку заново.", show_alert=True)
         return
-    await audit_admin_action(callback.from_user.id, "admin_edit_team", target_user_id=target_id, object_type="user", object_id=target_id)
+    await audit_admin_action(callback.from_user.id, "admin_edit_team", target_user_id=target_id, object_type="user", object_id=target_id, metadata={"old":team_label(target["team"]),"new":team_label(team)})
     await clear_flow(callback.from_user.id)
     await callback.message.answer("Департамент обновлён.")
     await send_admin_user_card(callback.message, target_id, callback.from_user.id)
@@ -5999,6 +6084,7 @@ async def admin_org_assign_set_callback(callback: CallbackQuery) -> None:
     async with pool.acquire() as conn:
         async with conn.transaction():
             await lock_org(conn)
+            old_team = await conn.fetchval('SELECT t.name FROM users u LEFT JOIN org_teams t ON t.id=u.org_team_id WHERE u.user_id=$1', target_id)
             assigned = await conn.fetchrow("""
                 UPDATE users AS u
                 SET org_team_id=t.id, updated_at=NOW()
@@ -6016,7 +6102,7 @@ async def admin_org_assign_set_callback(callback: CallbackQuery) -> None:
         return
     await audit_admin_action(
         callback.from_user.id, "admin_org_team_assigned",
-        target_user_id=target_id, object_type="org_team", object_id=team_id,
+        target_user_id=target_id, object_type="org_team", object_id=team_id, metadata={'old':old_team, 'new':assigned['name']},
     )
     await callback.message.answer(f"Команда назначена: {assigned['name']}.")
     await send_admin_user_card(callback.message, target_id, callback.from_user.id)
@@ -6035,6 +6121,7 @@ async def admin_org_assign_clear_callback(callback: CallbackQuery) -> None:
         return
     assert pool is not None
     async with pool.acquire() as conn:
+        old_team = await conn.fetchval('SELECT t.name FROM users u JOIN org_teams t ON t.id=u.org_team_id WHERE u.user_id=$1', target_id)
         cleared = await conn.fetchval("""
             UPDATE users
             SET org_team_id=NULL, updated_at=NOW()
@@ -6048,7 +6135,7 @@ async def admin_org_assign_clear_callback(callback: CallbackQuery) -> None:
         return
     await audit_admin_action(
         callback.from_user.id, "admin_org_team_unassigned",
-        target_user_id=target_id, object_type="user", object_id=target_id,
+        target_user_id=target_id, object_type="user", object_id=target_id, metadata={'old':old_team, 'new':None},
     )
     await callback.message.answer("Назначение команды снято.")
     await send_admin_user_card(callback.message, target_id, callback.from_user.id)
@@ -6651,22 +6738,69 @@ async def admin_week_activity_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    cycle_key = current_cycle()
+    await send_week_activity(callback.message, current_cycle())
+    await callback.answer()
+
+
+async def send_week_activity(message: Message, cycle_key: str) -> None:
     stats = await get_stats(cycle_key)
-    assert pool is not None
-    async with pool.acquire() as conn:
-        senders = await conn.fetchval("SELECT COUNT(DISTINCT sender_id) FROM thanks WHERE cycle_key=$1", cycle_key)
-        removed = await conn.fetchval("SELECT COUNT(*) FROM thanks WHERE cycle_key=$1 AND public_status='removed'", cycle_key)
-    await callback.message.answer(
-        "Активность недели\n\n"
-        f"Неделя: {cycle_key}\n"
+    counts = await get_week_thanks_counts(cycle_key)
+    await message.answer(
+        f"Активность недели\n\n{week_label(cycle_key)}\n\n"
         f"Ristretto: {stats['confirmed']} участников\n"
         f"Пар/троек: {stats['groups_week']}\n"
-        f"Благодарности: {stats['thanks_week']} от {senders} пользователей\n"
-        f"Публичные: {stats['thanks_public_week']}\n"
-        f"Удалено модерацией из публичного выпуска: {removed}"
+        f"Благодарности: {counts['total']} от {counts['senders']} пользователей\n"
+        f"Публичные (всего запрошено): {counts['public_total']}\n"
+        f"Одобрено / опубликовано: {counts['approved']}\n"
+        f"Ждут модерации: {counts['pending']}\n"
+        f"Исключено: {counts['removed']}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=week_navigation('week_activity', cycle_key)),
     )
+
+
+@router.callback_query(F.data.startswith('week_activity:'))
+async def week_activity_navigation(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    key = callback.data.split(':', 1)[1]
+    if not valid_view_week(key, datetime.now(TZ)):
+        await callback.answer('Неделя недоступна.', show_alert=True)
+        return
+    await send_week_activity(callback.message, key)
     await callback.answer()
+
+
+def week_navigation(prefix, key):
+    now = datetime.now(TZ)
+    nav = []
+    for delta, label in ((-1, '← Предыдущая'), (1, 'Следующая →')):
+        target = shift_week(key, delta)
+        if valid_view_week(target, now):
+            nav.append(InlineKeyboardButton(text=label, callback_data=f'{prefix}:{target}'))
+    rows = [nav] if nav else []
+    rows.extend([[InlineKeyboardButton(text='Текущая неделя', callback_data=f'{prefix}:{current_cycle(now)}')],
+                 [InlineKeyboardButton(text='Назад', callback_data='admin_home')]])
+    return rows
+
+
+async def get_week_thanks_counts(cycle_key):
+    assert pool is not None
+    async with pool.acquire() as conn:
+        return await conn.fetchrow("""
+            WITH entries AS (
+                SELECT sender_id, CASE WHEN include_in_digest=1 THEN public_status ELSE 'not_requested' END AS state
+                FROM thanks WHERE cycle_key=$1
+                UNION ALL
+                SELECT sender_id, status FROM group_thanks WHERE cycle_key=$1
+            )
+            SELECT COUNT(*) AS total, COUNT(DISTINCT sender_id) AS senders,
+                   COUNT(*) FILTER (WHERE state IN ('pending','approved','published','removed','cancelled')) AS public_total,
+                   COUNT(*) FILTER (WHERE state IN ('approved','published')) AS approved,
+                   COUNT(*) FILTER (WHERE state='pending') AS pending,
+                   COUNT(*) FILTER (WHERE state IN ('removed','cancelled')) AS removed
+            FROM entries
+        """, cycle_key)
 
 
 @router.callback_query(F.data == "admin_blocks_menu")
@@ -6725,16 +6859,44 @@ async def admin_highlights_menu_callback(callback: CallbackQuery) -> None:
     if not is_admin(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    cycle_key = current_cycle()
-    await ensure_digest_run(cycle_key)
-    status = await get_digest_status(cycle_key) or "draft"
-    pending = await get_pending_public_moderation(cycle_key)
-    await callback.message.answer(
-        f"Пятничные хайлайты · {cycle_key}\n\n"
-        f"Статус: {status}\n"
-        f"Ждут модерации: {len(pending)}",
+    await send_highlights_menu(callback.message, current_cycle())
+    await callback.answer()
+
+
+async def send_highlights_menu(message: Message, cycle_key: str) -> None:
+    status = await get_digest_status(cycle_key) or 'draft'
+    counts = await get_week_thanks_counts(cycle_key)
+    publication = scheduled_friday(cycle_key, TZ, THANKS_DIGEST_HOUR)
+    note = ''
+    now = datetime.now(TZ)
+    if status == 'draft':
+        if not can_approve_week(cycle_key, now, THANKS_REVIEW_HOUR):
+            note = '\n\nУтверждение откроется в пятницу в 15:00 МСК. До этого можно модерировать и смотреть предпросмотр.'
+        else:
+            note = '\n\nУтверждение закрывает сбор благодарностей этого выпуска.'
+            if now >= publication:
+                note += ' Плановое время уже наступило: после утверждения выпуск будет отправлен.'
+    await message.answer(
+        f'Пятничные хайлайты\n\nВыпуск: {date_label(publication)}\n'
+        f'Период: {week_label(cycle_key)}\nПубликация по расписанию: {publication:%d.%m.%Y %H:%M} МСК\n'
+        f'Статус: {DIGEST_STATUS.get(status, status)}\n\n'
+        f"Всего публичных благодарностей: {counts['public_total']}\n"
+        f"Одобрено / опубликовано: {counts['approved']}\nЖдут модерации: {counts['pending']}\n"
+        f"Исключено: {counts['removed']}" + note,
         reply_markup=digest_review_keyboard(cycle_key, status),
     )
+
+
+@router.callback_query(F.data.startswith('highlights_week:'))
+async def highlights_week_navigation(callback: CallbackQuery) -> None:
+    if not is_admin(callback.from_user.id):
+        await callback.answer('Нет доступа.', show_alert=True)
+        return
+    key = callback.data.split(':', 1)[1]
+    if not valid_view_week(key, datetime.now(TZ)):
+        await callback.answer('Неделя недоступна.', show_alert=True)
+        return
+    await send_highlights_menu(callback.message, key)
     await callback.answer()
 
 
@@ -6760,8 +6922,8 @@ async def set_user_role(target_user_id: int, role: str, actor_id: int) -> tuple[
             await conn.execute("""
                 INSERT INTO admin_audit_log (
                     admin_user_id, action, target_user_id, object_type, object_id, metadata, created_at
-                ) VALUES ($1, $2, $3, 'user', $3, '{}'::jsonb, NOW())
-            """, actor_id, "add_admin" if role == "admin" else "remove_admin", target_user_id)
+                ) VALUES ($1, $2, $3, 'user', $3, $4::jsonb, NOW())
+            """, actor_id, "add_admin" if role == "admin" else "remove_admin", target_user_id, json.dumps({'old':role_label(target['role']),'new':role_label(role)},ensure_ascii=False))
     await refresh_admin_cache()
     try:
         await configure_bot_commands()
@@ -6815,58 +6977,223 @@ async def admin_role_remove_callback(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "admin_audit_menu")
 async def admin_audit_menu_callback(callback: CallbackQuery) -> None:
     if not is_owner(callback.from_user.id):
-        await callback.answer("Только для владельца.", show_alert=True)
+        await callback.answer('Только для владельца.', show_alert=True)
         return
+    await send_audit_page(callback.message, 'all', None, 0)
+    await callback.answer()
+
+
+AUDIT_SELECT = """SELECT a.id,a.action,a.created_at,a.admin_user_id,a.target_user_id,a.object_type,a.object_id,a.metadata,
+    actor.display_name AS actor_name, target.display_name AS target_name
+    FROM admin_audit_log a LEFT JOIN users actor ON actor.user_id=a.admin_user_id
+    LEFT JOIN users target ON target.user_id=a.target_user_id WHERE """
+
+
+def audit_key(category, actor, page=0):
+    return f'{category}:{actor or 0}:{page}'
+
+
+def parse_audit_key(key):
+    category, actor, page = key.split(':')
+    actor, page = int(actor), int(page)
+    if category not in AUDIT_CATEGORIES or actor < 0 or actor > 9223372036854775807 or page < 0 or page > 100000:
+        raise ValueError('Некорректный фильтр')
+    return category, actor or None, page
+
+
+async def send_audit_page(message, category, actor, page):
+    where, params = audit_where(category, actor)
     assert pool is not None
     async with pool.acquire() as conn:
-        rows = await conn.fetch("""
-            SELECT a.action, a.created_at, a.metadata->>'reason' AS reason,
-                   actor.display_name AS actor_name,
-                   target.display_name AS target_name
-            FROM admin_audit_log a
-            LEFT JOIN users actor ON actor.user_id=a.admin_user_id
-            LEFT JOIN users target ON target.user_id=a.target_user_id
-            ORDER BY a.created_at DESC
-            LIMIT 20
-        """)
-    if not rows:
-        await callback.message.answer("Журнал действий пока пуст.")
+        total = await conn.fetchval('SELECT COUNT(*) FROM admin_audit_log a WHERE ' + where, *params)
+        page = min(page, max(0, (total-1)//10))
+        n = len(params)
+        rows = await conn.fetch(AUDIT_SELECT + where + f' ORDER BY a.created_at DESC,a.id DESC LIMIT ${n+1} OFFSET ${n+2}', *params, 10, page*10)
+        actor_name = await conn.fetchval('SELECT display_name FROM users WHERE user_id=$1', actor) if actor else None
+    label = actor_name or (str(actor) if actor else 'Все администраторы')
+    await message.answer(f'Журнал действий\n{AUDIT_CATEGORIES[category]} · {label}\nЗаписей: {total} · страница {page+1} из {max(1,(total+9)//10)}')
+    lines = []
+    for row in rows:
+        actor_label = row['actor_name'] or str(row['admin_user_id'])
+        target = f"\nСотрудник: {row['target_name'] or row['target_user_id']}" if row['target_user_id'] else ''
+        details = ''.join(f'\n{k}: {v}' for k,v in audit_details(row['metadata']))
+        lines.append(f"{audit_label(row['action'])}\n{row['created_at'].astimezone(TZ):%d.%m.%Y %H:%M} МСК\nАдминистратор: {actor_label}{target}{details}")
+    if lines:
+        for chunk in split_long_text('\n\n'.join(lines), 1800):
+            await message.answer(chunk)
     else:
-        lines = ["Последние действия администраторов"]
-        for row in rows:
-            when = row["created_at"].astimezone(TZ).strftime("%d.%m %H:%M")
-            actor = clean_name(row["actor_name"])
-            target = f" · {clean_name(row['target_name'])}" if row["target_name"] else ""
-            reason = f" · Причина: {row['reason']}" if row['reason'] and row['action']=="revoke_access" else ""
-            lines.append(f"• {when} · {actor} · {row['action']}{target}{reason}")
-        for chunk in split_long_text("\n".join(lines), 1800):
-            await callback.message.answer(chunk)
+        await message.answer('Нет записей по выбранным фильтрам.')
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton(text='← Новее', callback_data='audit_page:'+audit_key(category,actor,page-1)))
+    if (page+1)*10 < total:
+        nav.append(InlineKeyboardButton(text='Старее →', callback_data='audit_page:'+audit_key(category,actor,page+1)))
+    buttons = [nav] if nav else []
+    buttons.extend([[InlineKeyboardButton(text='Фильтр по действию', callback_data='audit_category:'+audit_key(category,actor))],
+                    [InlineKeyboardButton(text='Фильтр по администратору', callback_data='audit_actor:'+audit_key(category,actor))],
+                    [InlineKeyboardButton(text='Выгрузить CSV', callback_data='audit_csv:'+audit_key(category,actor))],
+                    [InlineKeyboardButton(text='Сбросить фильтры', callback_data='admin_audit_menu')],
+                    [InlineKeyboardButton(text='Назад', callback_data='admin_home')]])
+    await message.answer('Управление журналом', reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@router.callback_query(F.data.startswith('audit_page:'))
+@router.callback_query(F.data.startswith('audit_category:'))
+@router.callback_query(F.data.startswith('audit_actor:'))
+@router.callback_query(F.data.startswith('audit_csv:'))
+async def audit_navigation_callback(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer('Только для владельца.', show_alert=True)
+        return
+    operation, key = callback.data.split(':',1)
+    try:
+        category, actor, page = parse_audit_key(key)
+    except (ValueError,TypeError):
+        await callback.answer('Некорректный фильтр.',show_alert=True)
+        return
     await callback.answer()
+    if operation == 'audit_page':
+        await send_audit_page(callback.message, category, actor, page)
+    elif operation == 'audit_category':
+        await callback.message.answer('Выбери тип действия:', reply_markup=org_keyboard([
+            (label,'audit_page:'+audit_key(cat,actor)) for cat,label in AUDIT_CATEGORIES.items()
+        ] + [('Назад','audit_page:'+audit_key(category,actor))]))
+    elif operation == 'audit_actor':
+        assert pool is not None
+        async with pool.acquire() as conn:
+            actors = await conn.fetch("""SELECT DISTINCT a.admin_user_id,u.display_name FROM admin_audit_log a
+                LEFT JOIN users u ON u.user_id=a.admin_user_id ORDER BY u.display_name,a.admin_user_id LIMIT 21 OFFSET $1""",page*20)
+        options = [('Все администраторы','audit_page:'+audit_key(category,None))]
+        options.extend((row['display_name'] or str(row['admin_user_id']), 'audit_page:'+audit_key(category,row['admin_user_id'])) for row in actors[:20])
+        if page:
+            options.append(('← Предыдущие','audit_actor:'+audit_key(category,actor,page-1)))
+        if len(actors)>20:
+            options.append(('Следующие →','audit_actor:'+audit_key(category,actor,page+1)))
+        options.append(('Назад','audit_page:'+audit_key(category,actor)))
+        await callback.message.answer('Выбери администратора:', reply_markup=org_keyboard(options))
+    else:
+        where, params = audit_where(category,actor)
+        assert pool is not None
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(AUDIT_SELECT + where + ' ORDER BY a.created_at DESC,a.id DESC', *params)
+        if not rows:
+            await callback.message.answer('Нет записей для выгрузки.')
+            return
+        for i in range(0,len(rows),5000):
+            filename = f'ristretto-audit-{datetime.now(TZ):%Y%m%d}-{i//5000+1}.csv'
+            await callback.message.answer_document(BufferedInputFile(audit_csv(rows[i:i+5000],TZ), filename=filename),caption=f'Журнал: записи {i+1}–{min(i+5000,len(rows))} из {len(rows)}')
 
 
 @router.callback_query(F.data == "admin_bot_state")
 async def admin_bot_state_callback(callback: CallbackQuery) -> None:
     if not is_owner(callback.from_user.id):
-        await callback.answer("Только для владельца.", show_alert=True)
+        await callback.answer('Только для владельца.', show_alert=True)
         return
+    await send_bot_state(callback.message)
+    await callback.answer()
+
+
+def local_stamp(value):
+    return value.astimezone(TZ).strftime('%d.%m.%Y %H:%M МСК') if value else '—'
+
+
+def job_name_label(name):
+    if name in JOB_SPECS:
+        return JOB_SPECS[name][0]
+    for prefix,label in (('random_checkin_manual','Приглашение вручную'),('thanks_reminder_manual','Напоминание вручную'),('stage_test_delivery','Тестовая доставка'),('stage_test_summary','Тестовая сводка')):
+        if name.startswith(prefix):
+            return label
+    return f'Другая задача ({name})'
+
+
+async def delivery_metrics(conn, job, key):
+    if job in ('random_checkin','thanks_reminder','thanks_digest_prepare'):
+        delivered = await conn.fetchval('SELECT COUNT(*) FROM broadcast_deliveries WHERE job_name=$1 AND cycle_key=$2',job,key)
+        return f'Доставлено сообщений: {delivered}' if job!='thanks_digest_prepare' or delivered else 'Доставка уведомления: нет подтверждённой записи (старые запуски не учитывались).'
+    if job == 'random_match':
+        delivered = await conn.fetchval('SELECT COUNT(*) FROM match_notifications n JOIN match_groups g ON g.id=n.group_id WHERE g.cycle_key=$1',key)
+        solo = await conn.fetchval("SELECT COUNT(*) FROM broadcast_deliveries WHERE job_name='random_match_solo' AND cycle_key=$1",key)
+        return f'Доставлено уведомлений: {delivered+solo}'
+    if job == 'thanks_friday_delivery' or job=='stage_test_delivery':
+        personal = await conn.fetchrow("""SELECT COUNT(*) FILTER(WHERE personal_status='delivered') AS delivered,
+            COUNT(*) FILTER(WHERE personal_status='failed') AS failed,
+            COUNT(*) FILTER(WHERE personal_status='pending') AS pending FROM thanks WHERE cycle_key=$1""",key)
+        parts = await conn.fetchval('SELECT COUNT(*) FROM digest_deliveries WHERE cycle_key=$1',key)
+        return f"Личные: доставлено {personal['delivered']}, не доставлено {personal['failed']}, ожидают {personal['pending']} · доставлено частей дайджеста: {parts}"
+    if job == 'improvement_suggestions_summary':
+        # reported_at exists, but old records do not identify their precise scheduler run.
+        return 'Количество сообщений за этот запуск не фиксировалось.'
+    return 'Данные доставки не предусмотрены.'
+
+
+async def send_bot_state(message):
+    assert pool is not None
+    now = datetime.now(TZ)
+    async with pool.acquire() as conn:
+        jobs = await conn.fetch("""SELECT DISTINCT ON (job_name) job_name,cycle_key,status,started_at,completed_at,error_text
+            FROM scheduler_runs WHERE job_name=ANY($1::text[]) ORDER BY job_name,started_at DESC""",list(JOB_SPECS))
+        lookup = {row['job_name']:row for row in jobs}
+        unavailable = await conn.fetchval("SELECT COUNT(*) FROM users WHERE delivery_available=0 AND deleted_at IS NULL")
+        lines = ['Состояние бота',f'Недоступны для доставки: {unavailable}']
+        for job in JOB_SPECS:
+            row=lookup.get(job)
+            status=JOB_STATUS.get(row['status'],row['status']) if row else 'Ещё не запускалась'
+            details = [job_name_label(job),f'Статус: {status}',f"Последний запуск: {local_stamp(row['started_at'] if row else None)}",
+                       f"Завершение: {local_stamp(row['completed_at'] if row else None)}",f'Следующий плановый запуск: {local_stamp(next_job_time(job,now))}']
+            if row:
+                details.append(await delivery_metrics(conn,job,row['cycle_key']))
+                failures = await conn.fetchval('SELECT COUNT(*) FROM delivery_failure_log WHERE job_name=$1 AND cycle_key=$2',job,row['cycle_key'])
+                details.append(f'Зафиксировано неуспешных попыток: {failures}' if failures else 'Неуспешные попытки: нет записей (старые запуски не учитывались).')
+                if row['error_text']:
+                    details.append('Ошибка: '+safe_error(row['error_text']))
+            lines.append('\n'.join(details))
+    for chunk in split_long_text('\n\n'.join(lines),1800):
+        await message.answer(chunk)
+    await message.answer('Диагностика', reply_markup=org_keyboard([('Недоступные получатели','bot_diag:unavailable:0'),('Журнал ошибок','bot_diag:errors:0'),('История запусков','bot_diag:jobs:0'),('Обновить','admin_bot_state'),('Назад','admin_home')]))
+
+
+@router.callback_query(F.data.startswith('bot_diag:'))
+async def bot_diagnostics_callback(callback: CallbackQuery) -> None:
+    if not is_owner(callback.from_user.id):
+        await callback.answer('Только для владельца.',show_alert=True)
+        return
+    try:
+        _, kind, raw_page = callback.data.split(':')
+        page=int(raw_page)
+        if page<0 or page>100000 or kind not in ('unavailable','errors','jobs'):
+            raise ValueError
+    except ValueError:
+        await callback.answer('Некорректный запрос.',show_alert=True)
+        return
+    await callback.answer()
     assert pool is not None
     async with pool.acquire() as conn:
-        jobs = await conn.fetch("""
-            SELECT job_name, cycle_key, status, started_at, completed_at, error_text
-            FROM scheduler_runs
-            ORDER BY started_at DESC
-            LIMIT 10
-        """)
-        unavailable = await conn.fetchval("SELECT COUNT(*) FROM users WHERE delivery_available=0")
-    lines = ["Состояние бота", f"Недоступны для доставки: {unavailable}"]
-    if not jobs:
-        lines.append("Запусков scheduler пока нет.")
-    else:
-        lines.append("Последние задачи:")
-        for row in jobs:
-            lines.append(f"• {row['job_name']} · {row['cycle_key']} · {row['status']}")
-    await callback.message.answer("\n".join(lines))
-    await callback.answer()
+        if kind=='unavailable':
+            rows=await conn.fetch("""SELECT user_id,display_name,username,last_delivery_error_at,status FROM users
+                WHERE delivery_available=0 AND deleted_at IS NULL ORDER BY last_delivery_error_at DESC NULLS LAST,user_id LIMIT 11 OFFSET $1""",page*10)
+            lines=['Недоступные получатели']
+            for row in rows[:10]:
+                lines.append(f"{clean_name(row['display_name'])} · @{row['username']}" if row['username'] else f"{clean_name(row['display_name'])} · ID {row['user_id']}")
+                lines.append('Последняя ошибка: '+local_stamp(row['last_delivery_error_at']))
+        else:
+            query="""SELECT job_name,cycle_key,status,started_at,completed_at,error_text FROM scheduler_runs"""
+            if kind=='errors':
+                query+=" WHERE status='failed' OR error_text IS NOT NULL"
+            rows=await conn.fetch(query+' ORDER BY started_at DESC,job_name LIMIT 11 OFFSET $1',page*10)
+            lines=['Журнал ошибок задач' if kind=='errors' else 'История запусков']
+            for row in rows[:10]:
+                lines.append(f"{job_name_label(row['job_name'])} · {row['cycle_key']} · {JOB_STATUS.get(row['status'],row['status'])}\nЗапуск: {local_stamp(row['started_at'])} · завершение: {local_stamp(row['completed_at'])}")
+                if row['error_text']:
+                    lines.append(safe_error(row['error_text']))
+    if not rows:
+        lines.append('Записей нет.')
+    for chunk in split_long_text('\n\n'.join(lines),1800):
+        await callback.message.answer(chunk)
+    buttons=[]
+    if page: buttons.append(('← Новее',f'bot_diag:{kind}:{page-1}'))
+    if len(rows)>10: buttons.append(('Старее →',f'bot_diag:{kind}:{page+1}'))
+    buttons.append(('Назад','admin_bot_state'))
+    await callback.message.answer('Диагностика',reply_markup=org_keyboard(buttons))
 
 # =========================================================
 # АДМИНИСТРАТОР: СТАТИСТИКА И РУЧНЫЕ ЗАПУСКИ
@@ -6883,8 +7210,7 @@ async def get_stats(cycle_key: str) -> dict:
                 WHERE active=1 AND deleted_at IS NULL AND removed_by_admin=0
             """),
             "confirmed": await conn.fetchval("""
-                SELECT COUNT(*) FROM users
-                WHERE active=1 AND deleted_at IS NULL AND confirmed_cycle=$1
+                SELECT COUNT(*) FROM weekly_participation WHERE cycle_key=$1 AND response='yes'
             """, cycle_key),
             "removed": await conn.fetchval("""
                 SELECT COUNT(*) FROM users WHERE deleted_at IS NOT NULL
@@ -6894,8 +7220,9 @@ async def get_stats(cycle_key: str) -> dict:
                     (SELECT COUNT(*) FROM match_groups WHERE cycle_key=$1)
                     +
                     (SELECT COUNT(*) FROM meetings
-                     WHERE created_at >= date_trunc('week', NOW()))
-            """, cycle_key),
+                      WHERE created_at >= $2::timestamp AND created_at < $3::timestamp)
+            """, cycle_key, datetime.combine(week_start(cycle_key), datetime.min.time()),
+                 datetime.combine(week_start(cycle_key) + timedelta(days=7), datetime.min.time())),
             "groups_total": await conn.fetchval("""
                 SELECT
                     (SELECT COUNT(*) FROM match_groups)
@@ -6909,10 +7236,10 @@ async def get_stats(cycle_key: str) -> dict:
             """, cycle_key),
             "thanks_public_week": await conn.fetchval("""
                 SELECT COUNT(*) FROM thanks
-                WHERE cycle_key=$1 AND include_in_digest=1
+                WHERE cycle_key=$1 AND include_in_digest=1 AND public_status IN ('pending','approved','published')
             """, cycle_key) + await conn.fetchval("""
                 SELECT COUNT(*) FROM group_thanks
-                WHERE cycle_key=$1 AND status <> 'removed'
+                WHERE cycle_key=$1 AND status IN ('pending','approved','published')
             """, cycle_key),
         }
 
@@ -7301,6 +7628,73 @@ async def run_due_suggestion_summary(now: datetime) -> None:
 
 
 # =========================================================
+# ISOLATED STAGING TESTS (disabled unless all guards pass)
+# =========================================================
+async def require_stage_test(message):
+    if not is_owner(message.from_user.id):
+        await message.answer('Нет доступа.')
+        return False
+    environment = os.getenv('RAILWAY_ENVIRONMENT_NAME')
+    enabled = os.getenv('RISTRETTO_STAGING_TESTS')
+    if environment != 'staging' or enabled != '1':
+        await message.answer('Тестовый режим выключен.')
+        return False
+    identity = await bot.get_me()
+    if not stage_test_allowed(environment, enabled, identity.username):
+        await message.answer('Тестовая команда доступна только в отдельном staging-боте.')
+        return False
+    assert pool is not None
+    async with pool.acquire() as conn:
+        profiles = await conn.fetchval('SELECT COUNT(*) FROM users')
+    if profiles > 20:
+        await message.answer('Тестовый запуск запрещён: в базе больше 20 профилей. Проверь изоляцию staging.')
+        return False
+    return True
+
+
+@router.message(Command('stage_test_delivery'))
+async def stage_test_delivery_command(message: Message):
+    if not await require_stage_test(message):
+        return
+    args=(message.text or '').split()
+    if len(args)!=3 or args[2]!='CONFIRM' or args[1] not in (current_cycle(), next_cycle()):
+        await message.answer('Формат: /stage_test_delivery 2026-W49 CONFIRM. Только staging. Команда закрывает выбранный тестовый цикл и отправляет реальные сообщения тестовым аккаунтам.')
+        return
+    key=args[1]
+    if await get_digest_status(key)!='published':
+        if await get_digest_status(key)!='approved':
+            ok,text=await approve_digest(key,message.from_user.id,allow_early=True)
+            if not ok:
+                await message.answer(text)
+                return
+    try:
+        # No scheduler markers for normal jobs are altered by this test; the real delivery records deduplicate retries.
+        await friday_delivery(key)
+        assert pool is not None
+        async with pool.acquire() as conn:
+            metrics=await delivery_metrics(conn,'stage_test_delivery',key)
+        await message.answer(f'Тестовая доставка {key} завершена. {metrics}. Проверь сообщения на обоих аккаунтах.')
+    except Exception:
+        logging.exception('Ошибка тестовой доставки')
+        await message.answer('Тестовая доставка завершилась не полностью. Проверь логи.')
+
+
+@router.message(Command('stage_test_summary'))
+async def stage_test_summary_command(message: Message):
+    if not await require_stage_test(message):
+        return
+    if (message.text or '').split()[1:]!=['CONFIRM']:
+        await message.answer('Формат: /stage_test_summary CONFIRM. Отправит владельцу накопленные тестовые предложения и отметит их отправленными.')
+        return
+    try:
+        await send_suggestion_summary(datetime.now(TZ))
+        await message.answer('Проверка сводки завершена. Если новых предложений не было, отдельной сводки нет.')
+    except Exception:
+        logging.exception('Ошибка тестовой сводки')
+        await message.answer('Не удалось отправить сводку. Проверь логи.')
+
+
+# =========================================================
 # ОБРАБОТКА ТЕКСТА ВНУТРИ ДИАЛОГА
 # =========================================================
 @router.message()
@@ -7325,6 +7719,21 @@ async def flow_message_handler(message: Message) -> None:
             await message.answer('Спасибо за предложение! Мы сохранили его и учтём при дальнейшей работе над ботом.')
         else:
             await message.answer('Этот диалог уже завершён. Начать снова можно через /suggest.')
+        return
+    if admin_flow and admin_flow['flow_type']=='admin_thanks_revoke':
+        if not is_admin(message.from_user.id):
+            await clear_flow(message.from_user.id)
+            await message.answer('Нет доступа.')
+            return
+        if admin_flow['step']!='reason':
+            await message.answer('Используй кнопки подтверждения или отмены.')
+            return
+        if not 1 <= len(text) <= 400:
+            await message.answer('Укажи причину длиной до 400 символов.')
+            return
+        nonce=admin_flow['cycle_key']
+        await set_flow(message.from_user.id,'admin_thanks_revoke','confirm',cycle_key=nonce,recipient_id=admin_flow['recipient_id'],draft_text=text,target_group=admin_flow['target_group'])
+        await message.answer(f'Исключить благодарность и закрыть автору доступ?\nВнутренняя причина: {text}',reply_markup=org_keyboard([('Да, закрыть доступ',f'mod_revoke_confirm:{nonce}'),('Отмена',f'mod_revoke_cancel:{nonce}')]))
         return
     if admin_flow and admin_flow['flow_type']=='admin_access_close':
         if not is_admin(message.from_user.id):
@@ -7484,16 +7893,18 @@ async def flow_message_handler(message: Message) -> None:
                 return
             await set_display_name(target_id, text)
             action = "admin_edit_name"
+            old_value = target['display_name']
         elif admin_flow["step"] == "waiting_responsibility":
             if not 3 <= len(text) <= 150:
                 await message.answer("Описание должно содержать 3–150 символов.")
                 return
             await set_responsibility_text(target_id, text)
             action = "admin_edit_responsibility"
+            old_value = target['responsibility_text']
         else:
             await message.answer("Выбери департамент кнопкой или отмени редактирование.")
             return
-        await audit_admin_action(message.from_user.id, action, target_user_id=target_id, object_type="user", object_id=target_id)
+        await audit_admin_action(message.from_user.id, action, target_user_id=target_id, object_type="user", object_id=target_id, metadata={'old':old_value,'new':text})
         await clear_flow(message.from_user.id)
         await message.answer("Данные сотрудника обновлены.")
         await send_admin_user_card(message, target_id, message.from_user.id)
@@ -7722,9 +8133,10 @@ async def flow_message_handler(message: Message) -> None:
                                 callback_data="thanks_search_again",
                             )],
                             [InlineKeyboardButton(
-                                text="Выбрать по команде",
+                                text="Найти коллегу по департаменту",
                                 callback_data="thanks_browse_teams",
                             )],
+                            [InlineKeyboardButton(text="Поблагодарить команду или группу", callback_data="thanks_group_start")],
                             [InlineKeyboardButton(
                                 text="Отмена",
                                 callback_data="thanks_cancel",
@@ -7774,7 +8186,7 @@ async def flow_message_handler(message: Message) -> None:
         )
         await message.answer(
             "Как отправить спасибо?\n\n"
-            "В анонимном дайджесте имя автора не показываем и личное сообщение не отправляем.",
+            "В дайджесте автор всегда анонимен. Если выберешь личную отправку, получатель увидит твоё имя.",
             reply_markup=thanks_visibility_keyboard(),
         )
         return
@@ -7865,8 +8277,11 @@ async def run_due_scheduler_jobs(moment: datetime | None = None) -> None:
     ]
 
     for job_name, action in jobs:
-        if await scheduler_should_attempt(job_name, cycle_key, now):
-            await run_job_once(job_name, cycle_key, action)
+        try:
+            if await scheduler_should_attempt(job_name, cycle_key, now):
+                await run_job_once(job_name, cycle_key, action)
+        except Exception:
+            logging.exception('Не удалось выполнить задачу %s за %s',job_name,cycle_key)
 
 
 async def scheduler_loop() -> None:
