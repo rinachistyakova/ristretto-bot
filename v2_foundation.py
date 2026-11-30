@@ -34,6 +34,7 @@ async def ensure_v2_foundation(conn, owner_id: int) -> None:
     await conn.execute("""
         UPDATE users
         SET status = CASE
+            WHEN status='access_denied' OR COALESCE(removed_by_admin,0)=1 THEN 'access_denied'
             WHEN deleted_at IS NOT NULL THEN 'self_deleted'
             ELSE COALESCE(NULLIF(status, ''), 'active')
         END
@@ -52,14 +53,24 @@ async def ensure_v2_foundation(conn, owner_id: int) -> None:
         WHERE user_id = $1
     """, owner_id)
 
-    # Existing users need to fill the new profile fields later,
-    # but this flag is not used by the old UX yet.
+    # Only existing active/paused employees use the legacy-profile migration flow.
+    # New applications retain their own onboarding step; closed profiles are not reopened.
+    # Preserve the closed account's previous flag until an administrator restores access.
     await conn.execute("""
         UPDATE users
-        SET profile_migration_required = 1
-        WHERE team IS NULL
-           OR responsibility_text IS NULL
-           OR TRIM(COALESCE(responsibility_text, '')) = ''
+        SET profile_migration_required = 0
+        WHERE status IN ('pending_activation','self_deleted')
+          AND profile_migration_required IS DISTINCT FROM 0
+    """)
+    await conn.execute("""
+        UPDATE users
+        SET profile_migration_required = CASE
+            WHEN NULLIF(TRIM(team),'') IS NULL OR NULLIF(TRIM(responsibility_text),'') IS NULL
+                 OR onboarding_step IS DISTINCT FROM 'completed' THEN 1
+            ELSE 0
+        END
+        WHERE status IN ('active','paused')
+          AND deleted_at IS NULL AND removed_by_admin=0
     """)
 
     await conn.execute(

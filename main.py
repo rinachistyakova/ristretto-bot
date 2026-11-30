@@ -82,6 +82,7 @@ dp = Dispatcher()
 router = Router()
 pool: asyncpg.Pool | None = None
 _send_lock = asyncio.Lock()
+_checkin_delivery_lock = asyncio.Lock()
 _digest_delivery_lock = asyncio.Lock()
 _friday_delivery_lock = asyncio.Lock()
 _last_send_monotonic = 0.0
@@ -707,7 +708,9 @@ async def set_display_name(user_id: int, display_name: str) -> None:
         """, display_name, user_id)
 
 
-async def set_profile_team(user_id: int, team: str) -> bool:
+async def set_profile_team(user_id: int, team: str, onboarding_target: str | None = None) -> bool:
+    if onboarding_target not in (None, "responsibility", "completed"):
+        return False
     assert pool is not None
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -717,9 +720,14 @@ async def set_profile_team(user_id: int, team: str) -> bool:
             result = await conn.execute("""
                 UPDATE users SET team=$1,
                     org_team_id=CASE WHEN team IS DISTINCT FROM $1 THEN NULL ELSE org_team_id END,
+                    onboarding_step=COALESCE($3::text,onboarding_step),
+                    profile_migration_required=CASE WHEN $3::text='completed' THEN 0 ELSE profile_migration_required END,
                     updated_at=NOW()
                 WHERE user_id=$2 AND deleted_at IS NULL
-            """, team,user_id)
+                  AND ($3::text IS NULL OR (onboarding_step='team' AND removed_by_admin=0
+                       AND (status='pending_activation' OR
+                            (status IN ('active','paused') AND profile_migration_required=1))))
+            """, team,user_id,onboarding_target)
             return result == 'UPDATE 1'
 
 
@@ -998,6 +1006,29 @@ async def record_weekly_invite(user_id: int, cycle_key: str) -> None:
         """, user_id, cycle_key)
 
 
+async def weekly_invitation_recorded(user_id: int, cycle_key: str) -> bool:
+    assert pool is not None
+    async with pool.acquire() as conn:
+        return bool(await conn.fetchval("""
+            SELECT EXISTS (
+                SELECT 1 FROM weekly_participation
+                WHERE user_id=$1 AND cycle_key=$2
+                  AND (invited_at IS NOT NULL OR response IS NOT NULL)
+            ) OR EXISTS (
+                SELECT 1 FROM broadcast_deliveries
+                WHERE user_id=$1 AND cycle_key=$2
+                  AND job_name LIKE 'random_checkin%'
+            )
+        """, user_id, cycle_key))
+
+
+def checkin_profile_eligible(user) -> bool:
+    return bool(user and user["status"] == "active" and user["active"] == 1
+                and user["deleted_at"] is None and user["removed_by_admin"] == 0
+                and user["profile_migration_required"] == 0
+                and user["onboarding_step"] == "completed")
+
+
 async def get_weekly_response(user_id: int, cycle_key: str) -> str | None:
     assert pool is not None
     async with pool.acquire() as conn:
@@ -1225,7 +1256,12 @@ async def get_job_status(job_name: str, cycle_key: str) -> str | None:
 
 
 async def run_job_once(job_name: str, cycle_key: str, action) -> bool:
-    claimed = await claim_job(job_name, cycle_key)
+    # Serialize the matching claim with automatic invitation delivery in this worker.
+    if job_name == "random_match":
+        async with _checkin_delivery_lock:
+            claimed = await claim_job(job_name, cycle_key)
+    else:
+        claimed = await claim_job(job_name, cycle_key)
     if not claimed:
         return False
 
@@ -1544,34 +1580,31 @@ async def notify_owner_pending_activation(user_id: int) -> None:
 
 
 async def maybe_offer_current_week_after_profile_update(user_id: int) -> None:
-    user = await get_user(user_id)
-    if not user or user["status"] != "active" or user["active"] != 1:
-        return
-
-    now = datetime.now(TZ)
-    before_tuesday_0001 = (
-        now.weekday() == 0
-        or (now.weekday() == 1 and now.hour == 0 and now.minute == 0)
-    )
-    if not before_tuesday_0001:
-        return
-
-    cycle_key = current_cycle(now)
-    if await get_weekly_response(user_id, cycle_key) is not None:
-        return
-
-    match_status = await get_job_status("random_match", cycle_key)
-    if match_status is not None:
-        return
-
+    # Same window as the normal scheduler; before Monday 10 the scheduler will invite.
     try:
-        await safe_send_message(
-            user_id,
-            "Готов(а) к Random Ristretto на этой неделе?",
-            reply_markup=checkin_keyboard(cycle_key),
-        )
-        await record_weekly_invite(user_id, cycle_key)
-        await mark_broadcast_delivered("random_checkin", cycle_key, user_id)
+        async with _checkin_delivery_lock:
+            user = await get_user(user_id)
+            if not checkin_profile_eligible(user):
+                return
+            now = datetime.now(TZ)
+            if not scheduler_new_run_due("random_checkin", now):
+                return
+            cycle_key = current_cycle(now)
+            if await get_job_status("random_match", cycle_key) is not None:
+                return
+            if await weekly_invitation_recorded(user_id, cycle_key):
+                return
+            # Recheck the deadline after the database queries, not just on entry.
+            now = datetime.now(TZ)
+            if current_cycle(now) != cycle_key or not scheduler_new_run_due("random_checkin", now):
+                return
+            await safe_send_message(
+                user_id,
+                "Готов(а) к Random Ristretto на этой неделе?",
+                reply_markup=checkin_keyboard(cycle_key),
+            )
+            await record_weekly_invite(user_id, cycle_key)
+            await mark_broadcast_delivered("random_checkin", cycle_key, user_id)
     except TelegramForbiddenError:
         await deactivate_unreachable_user(user_id)
     except Exception:
@@ -1585,14 +1618,15 @@ async def finish_profile_after_responsibility(message: Message, user_id: int, te
 
     was_migration = user_before["profile_migration_required"] == 1
 
-    await set_responsibility_text(user_id, text)
-    await complete_profile_setup(user_id)
+    if not await advance_profile_step(user_id, "responsibility", "completed", responsibility=text):
+        await message.answer("Этот шаг уже завершён или профиль недоступен.")
+        return
     revision = await get_flow(user_id)
     if revision and revision["flow_type"] == "profile_revision_target":
         await clear_flow(user_id)
     user = await get_user(user_id)
 
-    if not user:
+    if not user or profile_access_problem(user):
         return
 
     if user["status"] == "pending_activation":
@@ -1654,14 +1688,54 @@ async def start(message: Message) -> None:
     await message.answer(user_help_text(user), reply_markup=suggestion_button() if suggestion_allowed(user) else None)
 
 
+def profile_access_problem(user) -> str | None:
+    if not user:
+        return "Сначала отправь /start."
+    if user["status"] == "access_denied" or user["removed_by_admin"] == 1:
+        return access_denied_message()
+    if user["status"] == "self_deleted" or user["deleted_at"] is not None:
+        return "Профиль удалён. Чтобы вернуться, отправь /start."
+    if user["status"] not in {"active", "paused", "pending_activation"}:
+        return "Профиль недоступен."
+    return None
+
+
+async def advance_profile_step(user_id: int, expected: str, target: str,
+                               name: str | None = None, migration_only: bool = False,
+                               responsibility: str | None = None) -> bool:
+    """Change only the currently eligible onboarding step, even if a callback raced a revoke."""
+    assert pool is not None
+    async with pool.acquire() as conn:
+        changed = await conn.execute("""
+            UPDATE users SET onboarding_step=$3,
+                display_name=COALESCE($4::text,display_name),
+                name_confirmed=CASE WHEN $4::text IS NULL THEN name_confirmed ELSE 1 END,
+                responsibility_text=COALESCE($6::text,responsibility_text),
+                profile_migration_required=CASE WHEN $3='completed' THEN 0 ELSE profile_migration_required END,
+                updated_at=NOW()
+            WHERE user_id=$1 AND onboarding_step=$2
+              AND deleted_at IS NULL AND removed_by_admin=0
+              AND ((status IN ('active','paused') AND profile_migration_required=1)
+                   OR (NOT $5::boolean AND status='pending_activation'))
+        """, user_id, expected, target, name, migration_only, responsibility)
+        return changed == 'UPDATE 1'
+
+
 @router.callback_query(F.data == "profile_migration_start")
 async def profile_migration_start_callback(callback: CallbackQuery) -> None:
     user = await get_user(callback.from_user.id)
-    if not user or user["profile_migration_required"] != 1:
+    problem = profile_access_problem(user)
+    if problem:
+        await callback.answer(problem, show_alert=True)
+        return
+    if user["status"] not in {"active", "paused"} or user["profile_migration_required"] != 1:
         await callback.answer("Профиль уже обновлён.", show_alert=True)
         return
-
-    await set_onboarding_step(callback.from_user.id, "name_confirm")
+    if user["onboarding_step"] != "completed" or not await advance_profile_step(
+        callback.from_user.id, "completed", "name_confirm", migration_only=True,
+    ):
+        await callback.answer("Этот шаг уже завершён.", show_alert=True)
+        return
     user = await get_user(callback.from_user.id)
     await send_profile_step(callback.message, user)
     await callback.answer()
@@ -1670,16 +1744,19 @@ async def profile_migration_start_callback(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "profile_keep_name")
 async def profile_keep_name_callback(callback: CallbackQuery) -> None:
     user = await get_user(callback.from_user.id)
+    problem = profile_access_problem(user)
+    if problem:
+        await callback.answer(problem, show_alert=True)
+        return
     if (
-        not user
+        user["status"] not in {"active", "paused"}
         or user["profile_migration_required"] != 1
         or user["onboarding_step"] != "name_confirm"
+        or not await advance_profile_step(callback.from_user.id, "name_confirm", "team",
+                                          name=clean_name(user["display_name"]), migration_only=True)
     ):
         await callback.answer("Этот шаг уже завершён.", show_alert=True)
         return
-
-    await set_display_name(callback.from_user.id, clean_name(user["display_name"]))
-    await set_onboarding_step(callback.from_user.id, "team")
     user = await get_user(callback.from_user.id)
     await send_profile_step(callback.message, user)
     await callback.answer()
@@ -1688,11 +1765,18 @@ async def profile_keep_name_callback(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "profile_change_name")
 async def profile_change_name_callback(callback: CallbackQuery) -> None:
     user = await get_user(callback.from_user.id)
-    if not user or user["profile_migration_required"] != 1:
+    problem = profile_access_problem(user)
+    if problem:
+        await callback.answer(problem, show_alert=True)
+        return
+    if user["status"] not in {"active", "paused"} or user["profile_migration_required"] != 1:
         await callback.answer("Профиль уже обновлён.", show_alert=True)
         return
-
-    await set_onboarding_step(callback.from_user.id, "name")
+    if user["onboarding_step"] != "name_confirm" or not await advance_profile_step(
+        callback.from_user.id, "name_confirm", "name", migration_only=True,
+    ):
+        await callback.answer("Этот шаг уже завершён.", show_alert=True)
+        return
     user = await get_user(callback.from_user.id)
     await send_profile_step(callback.message, user)
     await callback.answer()
@@ -1706,9 +1790,12 @@ async def profile_team_callback(callback: CallbackQuery) -> None:
         return
 
     user = await get_user(callback.from_user.id)
+    problem = profile_access_problem(user)
+    if problem:
+        await callback.answer(problem, show_alert=True)
+        return
     if (
-        not user
-        or user["onboarding_step"] != "team"
+        user["onboarding_step"] != "team"
         or (
             user["status"] != "pending_activation"
             and user["profile_migration_required"] != 1
@@ -1717,21 +1804,27 @@ async def profile_team_callback(callback: CallbackQuery) -> None:
         await callback.answer("Этот шаг уже завершён.", show_alert=True)
         return
 
-    if not await set_profile_team(callback.from_user.id, team):
-        await callback.answer("Департамент больше недоступен. Открой профиль заново.", show_alert=True)
-        return
     revision = await get_flow(callback.from_user.id)
-    if (
-        revision and revision["flow_type"] == "profile_revision_target"
-        and revision["cycle_key"] == "team"
-    ):
-        await complete_profile_setup(callback.from_user.id)
+    correcting = bool(user["status"] == "pending_activation" and revision
+                      and revision["flow_type"] == "profile_revision_target"
+                      and revision["cycle_key"] == "team")
+    if not await set_profile_team(callback.from_user.id, team,
+                                  onboarding_target="completed" if correcting else "responsibility"):
+        fresh = await get_user(callback.from_user.id)
+        problem = profile_access_problem(fresh)
+        if problem:
+            await callback.answer(problem, show_alert=True)
+        elif fresh["onboarding_step"] != "team":
+            await callback.answer("Этот шаг уже завершён.", show_alert=True)
+        else:
+            await callback.answer("Департамент больше недоступен. Открой профиль заново.", show_alert=True)
+        return
+    if correcting:
         await clear_flow(callback.from_user.id)
         await callback.message.answer("Департамент исправлен. Профиль снова отправлен на проверку.")
         await notify_owner_pending_activation(callback.from_user.id)
         await callback.answer()
         return
-    await set_onboarding_step(callback.from_user.id, "responsibility")
     user = await get_user(callback.from_user.id)
     await send_profile_step(callback.message, user)
     await callback.answer()
@@ -1756,11 +1849,14 @@ async def profile_command(message: Message) -> None:
         await send_profile_step(message, user)
         return
 
-    if user["profile_migration_required"] == 1:
-        await message.answer(
-            "Сначала нужно один раз дополнить профиль.",
-            reply_markup=profile_migration_start_keyboard(),
-        )
+    if user["status"] in {"active", "paused"} and user["profile_migration_required"] == 1:
+        if user["onboarding_step"] != "completed":
+            await send_profile_step(message, user)
+        else:
+            await message.answer(
+                "Сначала нужно один раз дополнить профиль.",
+                reply_markup=profile_migration_start_keyboard(),
+            )
         return
 
     await show_profile(message, user)
@@ -2128,13 +2224,29 @@ async def send_weekly_checkin(cycle_key: str, delivery_job: str = "random_checki
 
     for user in users:
         try:
-            await safe_send_message(
-                user["user_id"],
-                "Готов(а) к Random Ristretto на этой неделе?",
-                reply_markup=checkin_keyboard(cycle_key),
-            )
-            await record_weekly_invite(user["user_id"], cycle_key)
-            await mark_broadcast_delivered(delivery_job, cycle_key, user["user_id"])
+            async with _checkin_delivery_lock:
+                user_id = user["user_id"]
+                # Manual admin test broadcasts retain their explicit repeat semantics.
+                if delivery_job == "random_checkin":
+                    now = datetime.now(TZ)
+                    if current_cycle(now) != cycle_key or not scheduler_new_run_due("random_checkin", now):
+                        break
+                    if await get_job_status("random_match", cycle_key) is not None:
+                        break
+                    if not checkin_profile_eligible(await get_user(user_id)):
+                        continue
+                    if await weekly_invitation_recorded(user_id, cycle_key):
+                        continue
+                    now = datetime.now(TZ)
+                    if current_cycle(now) != cycle_key or not scheduler_new_run_due("random_checkin", now):
+                        break
+                await safe_send_message(
+                    user_id,
+                    "Готов(а) к Random Ristretto на этой неделе?",
+                    reply_markup=checkin_keyboard(cycle_key),
+                )
+                await record_weekly_invite(user_id, cycle_key)
+                await mark_broadcast_delivered(delivery_job, cycle_key, user_id)
         except TelegramForbiddenError:
             logging.warning("Пользователь %s заблокировал бота", user["user_id"])
             await deactivate_unreachable_user(user["user_id"])
@@ -6653,6 +6765,14 @@ async def restore_denied_user(user_id: int, actor_id: int) -> str | None:
                 access_denied_at=NULL,access_denied_reason=NULL,access_denied_reason_text=NULL,access_denied_by=NULL,
                 access_denied_previous_status=NULL, updated_at=NOW()
                 WHERE user_id=$1""",user_id,status,int(status=='active'))
+            await conn.execute("""
+                UPDATE users SET profile_migration_required=CASE
+                    WHEN status='pending_activation' THEN 0
+                    WHEN NULLIF(TRIM(team),'') IS NULL OR NULLIF(TRIM(responsibility_text),'') IS NULL
+                         OR onboarding_step IS DISTINCT FROM 'completed' THEN 1
+                    ELSE 0 END
+                WHERE user_id=$1 AND status IN ('active','pending_activation')
+            """, user_id)
             await conn.execute('DELETE FROM user_flows WHERE user_id=$1',user_id)
             await conn.execute("""INSERT INTO admin_audit_log
                 (admin_user_id,action,target_user_id,object_type,object_id,metadata,created_at)
@@ -8003,6 +8123,9 @@ async def flow_message_handler(message: Message) -> None:
 
     # Новый онбординг и одноразовая миграция профиля хранят текущий шаг в users,
     # поэтому переживают рестарт бота без потери прогресса.
+    if user and (problem := profile_access_problem(user)):
+        await message.answer(problem)
+        return
     if user and (
         user["status"] == "pending_activation"
         or user["profile_migration_required"] == 1
@@ -8016,18 +8139,19 @@ async def flow_message_handler(message: Message) -> None:
                 )
                 return
 
-            await set_display_name(message.from_user.id, text)
             revision = await get_flow(message.from_user.id)
-            if (
-                revision and revision["flow_type"] == "profile_revision_target"
-                and revision["cycle_key"] == "name"
-            ):
-                await complete_profile_setup(message.from_user.id)
+            correcting = bool(user["status"] == "pending_activation" and revision
+                              and revision["flow_type"] == "profile_revision_target"
+                              and revision["cycle_key"] == "name")
+            if not await advance_profile_step(message.from_user.id, "name",
+                                              "completed" if correcting else "team", name=text):
+                await message.answer("Этот шаг уже завершён или профиль недоступен.")
+                return
+            if correcting:
                 await clear_flow(message.from_user.id)
                 await message.answer("Имя исправлено. Профиль снова отправлен на проверку.")
                 await notify_owner_pending_activation(message.from_user.id)
                 return
-            await set_onboarding_step(message.from_user.id, "team")
             user = await get_user(message.from_user.id)
             await send_profile_step(message, user)
             return
